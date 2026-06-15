@@ -257,9 +257,9 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
                 File.WriteAllText(path,
                     "# One Fanbox creator URL or ID per line.\r\n" +
                     "# Examples:\r\n" +
-                    "# https://yatadurian.fanbox.cc/\r\n" +
-                    "# https://www.fanbox.cc/@wade\r\n" +
-                    "# wade\r\n");
+                    "# https://creatorname.fanbox.cc/\r\n" +
+                    "# https://www.fanbox.cc/@creatorname\r\n" +
+                    "# creatorname\r\n");
             }
 
             Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
