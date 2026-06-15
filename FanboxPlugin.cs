@@ -112,6 +112,9 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
     public ArtworkId? TryParseFilename(string fileName)
         => FanboxFilenameRules.TryParseFile(fileName);
 
+    public ArtworkId? TryParseUrl(string url)
+        => FanboxFilenameRules.TryParseUrl(url);
+
     public ArtworkId? TryParseArtworkFolderName(string folderName)
         => FanboxFilenameRules.TryParseArtworkFolder(folderName);
 

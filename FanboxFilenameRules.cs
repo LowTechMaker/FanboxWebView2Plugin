@@ -13,7 +13,7 @@ internal static partial class FanboxFilenameRules
     [GeneratedRegex(@"(?:^|[ _.-])(?:fanbox|posts?)[ _.-]*(?<post>\d{3,12})(?:\D|$)", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex MarkedPostPattern();
 
-    [GeneratedRegex(@"^(?<post>\d{3,12})_(?<page>\d{1,4})(?:\D|$)", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?<post>\d{3,12})_(?<page>\d{1,4})(?:\.|$)", RegexOptions.CultureInvariant)]
     private static partial Regex GalleryDlPattern();
 
     [GeneratedRegex(@"[\(\[](?<post>\d{3,12})[\)\]]\s*$", RegexOptions.CultureInvariant)]
@@ -38,6 +38,14 @@ internal static partial class FanboxFilenameRules
 
         var galleryDl = GalleryDlPattern().Match(name);
         return galleryDl.Success ? FromPostId(galleryDl.Groups["post"].Value) : null;
+    }
+
+    public static ArtworkId? TryParseUrl(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+
+        var match = PostUrlPattern().Match(url);
+        return match.Success ? FromUrl(match) : null;
     }
 
     public static ArtworkId? TryParseArtworkFolder(string folderName)
