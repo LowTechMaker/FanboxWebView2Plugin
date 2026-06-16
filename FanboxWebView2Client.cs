@@ -497,10 +497,11 @@ internal sealed partial class FanboxWebView2Client : IDisposable
                 if (_hwnd == IntPtr.Zero)
                     throw new InvalidOperationException("Failed to create Fanbox WebView2 host window.");
 
-                _environment = await CoreWebView2Environment.CreateAsync(userDataFolder: _userDataFolder);
-                _controller = await _environment.CreateCoreWebView2ControllerAsync(_hwnd);
+                var options = new CoreWebView2EnvironmentOptions();
+                _environment = await CoreWebView2Environment.CreateWithOptionsAsync(string.Empty, _userDataFolder, options);
+                _controller = await _environment.CreateCoreWebView2ControllerAsync(CoreWebView2ControllerWindowReference.CreateFromWindowHandle((ulong)_hwnd));
                 _webView = _controller.CoreWebView2;
-                _controller.Bounds = new System.Drawing.Rectangle(0, 0, 1000, 720);
+                _controller.Bounds = new Windows.Foundation.Rect(0, 0, 1000, 720);
                 _controller.IsVisible = false;
             }).ConfigureAwait(false);
 
@@ -694,7 +695,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         SetWindowText(_hwnd, "Fanbox - Complete login or challenge");
         SetWindowPos(_hwnd, IntPtr.Zero, 100, 100, 1020, 780, SWP_NOZORDER);
         _controller!.IsVisible = true;
-        _controller.Bounds = new System.Drawing.Rectangle(0, 0, 1000, 720);
+        _controller.Bounds = new Windows.Foundation.Rect(0, 0, 1000, 720);
 
         _webView!.Navigate(pageUrl);
 
