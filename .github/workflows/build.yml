@@ -11,14 +11,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout plugin
-        uses: actions/checkout@v4
-
-      - name: Checkout SceneGallery SDK
-        uses: actions/checkout@v4
-        with:
-          repository: LowTechMaker/KoikatsuSceneGallery
-          path: KoikatsuSceneGallery
+      - uses: actions/checkout@v4
 
       - name: Setup .NET 10
         uses: actions/setup-dotnet@v4
@@ -27,4 +20,4 @@ jobs:
           dotnet-quality: "ga"
 
       - name: Build
-        run: dotnet build SceneGallery.Plugin.FanboxWebView2.csproj -c Release -p:SceneGalleryAppDir="$env:GITHUB_WORKSPACE\KoikatsuSceneGallery"
+        run: dotnet build -c Release
