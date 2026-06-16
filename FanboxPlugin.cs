@@ -4,6 +4,7 @@ using System.Reflection;
 using SceneGallery.PluginSdk;
 
 [assembly: AssemblyMetadata("PluginDescription", "Imports pixivFANBOX metadata through a WebView2 browser context")]
+[assembly: AssemblyMetadata("PluginUpdateUrl", "https://github.com/lowtechmaker/FanboxWebView2Plugin")]
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
