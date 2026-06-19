@@ -36,6 +36,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     private static readonly TimeSpan NavigationTimeout = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan ChallengeTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20)];
 
     private readonly RateLimiter _rateLimiter;
     private readonly Action<string> _log;
@@ -71,13 +72,43 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     public async Task<FanboxCreatorData?> FetchCreatorAsync(string creatorId, CancellationToken ct)
     {
-        using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
-        var json = await FetchJsonFromCreatorOriginAsync(
-            creatorId,
-            $"https://api.fanbox.cc/creator.get?creatorId={Uri.EscapeDataString(creatorId)}",
-            ct).ConfigureAwait(false);
+        for (var attempt = 0; ; attempt++)
+        {
+            using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
 
-        return json is null ? null : FanboxApiModels.ParseCreator(json, creatorId);
+            try
+            {
+                var json = await FetchJsonFromCreatorOriginAsync(
+                    creatorId,
+                    $"https://api.fanbox.cc/creator.get?creatorId={Uri.EscapeDataString(creatorId)}",
+                    ct).ConfigureAwait(false);
+
+                if (json is not null)
+                    return FanboxApiModels.ParseCreator(json, creatorId);
+
+                if (attempt < RetryDelays.Length)
+                {
+                    _log($"Fanbox WebView2 creator fetch returned no data for {creatorId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (attempt < RetryDelays.Length)
+            {
+                _log($"Fanbox WebView2 creator fetch failed for {creatorId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                throw;
+            }
+        }
     }
 
     public async Task<FanboxPostData?> FetchPostAsync(
@@ -85,8 +116,6 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         IReadOnlyList<string> creatorCandidates,
         CancellationToken ct)
     {
-        using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
-
         var creators = BuildCreatorCandidates(key, creatorCandidates);
         if (creators.Count == 0)
         {
@@ -94,14 +123,42 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             return null;
         }
 
-        foreach (var creatorId in creators)
+        for (var attempt = 0; ; attempt++)
         {
-            var data = await FetchPostPageAsync(creatorId, key, ct).ConfigureAwait(false);
-            if (data is not null)
-                return data;
-        }
+            using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
 
-        return null;
+            try
+            {
+                foreach (var creatorId in creators)
+                {
+                    var data = await FetchPostPageAsync(creatorId, key, ct).ConfigureAwait(false);
+                    if (data is not null)
+                        return data;
+                }
+
+                if (attempt < RetryDelays.Length)
+                {
+                    _log($"Fanbox WebView2 post fetch returned no data for {key.PostId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                    continue;
+                }
+
+                return null;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (attempt < RetryDelays.Length)
+            {
+                _log($"Fanbox WebView2 post fetch failed for {key.PostId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                throw;
+            }
+        }
     }
 
     private static IReadOnlyList<string> BuildCreatorCandidates(
