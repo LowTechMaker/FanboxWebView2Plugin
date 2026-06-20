@@ -114,7 +114,8 @@ internal sealed partial class FanboxWebView2Client : IDisposable
     public async Task<FanboxPostData?> FetchPostAsync(
         FanboxPostKey key,
         IReadOnlyList<string> creatorCandidates,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool retryOnFailure = true)
     {
         var creators = BuildCreatorCandidates(key, creatorCandidates);
         if (creators.Count == 0)
@@ -136,7 +137,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
                         return data;
                 }
 
-                if (attempt < RetryDelays.Length)
+                if (retryOnFailure && attempt < RetryDelays.Length)
                 {
                     _log($"Fanbox WebView2 post fetch returned no data for {key.PostId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
                     await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
@@ -199,7 +200,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             await Task.Delay(1500, ct).ConfigureAwait(false);
 
         var snapshot = await RunOnWebViewThread(() => ReadPostPageAsync()).ConfigureAwait(false);
-        if (snapshot.Href?.Contains("/404", StringComparison.OrdinalIgnoreCase) == true)
+        if (LooksLike404Page(snapshot.Href))
         {
             _log($"Fanbox WebView2 post page was 404 for {postUrl}");
             return null;
@@ -326,6 +327,15 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             return path.Groups["path"].Value;
 
         return null;
+    }
+
+    private static bool LooksLike404Page(string? href)
+    {
+        if (string.IsNullOrWhiteSpace(href)) return false;
+        if (!Uri.TryCreate(href, UriKind.Absolute, out var uri)) return false;
+        var path = uri.AbsolutePath.TrimEnd('/');
+        return string.Equals(path, "/404", StringComparison.OrdinalIgnoreCase)
+               || path.EndsWith("/404", StringComparison.OrdinalIgnoreCase);
     }
 
     private static PagePostMetadata? ParseHydrationMetadata(string? json, string postId)
@@ -503,7 +513,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
         if (ShouldShowChallenge(result))
         {
-            var completed = await RunOnWebViewThread(() => ShowBrowserForChallengeAsync(originUrl, apiUrl, ct)).ConfigureAwait(false);
+            var completed = await ShowBrowserForChallengeAsync(originUrl, apiUrl, ct).ConfigureAwait(false);
             if (!completed)
                 return null;
 
@@ -748,30 +758,46 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     private async Task<bool> ShowBrowserForChallengeAsync(string pageUrl, string apiUrl, CancellationToken ct)
     {
-        ShowWindow(_hwnd, SW_SHOW);
-        SetWindowText(_hwnd, "Fanbox - Complete login or challenge");
-        SetWindowPos(_hwnd, IntPtr.Zero, 100, 100, 1020, 780, SWP_NOZORDER);
-        _controller!.IsVisible = true;
-        _controller.Bounds = new Windows.Foundation.Rect(0, 0, 1000, 720);
-
-        _webView!.Navigate(pageUrl);
-
-        var tcs = new TaskCompletionSource<bool>();
-        using var cancelReg = ct.Register(() => tcs.TrySetCanceled(ct));
-        using var timeout = new CancellationTokenSource(ChallengeTimeout);
-        using var timeoutReg = timeout.Token.Register(() => tcs.TrySetResult(false));
-
-        while (!tcs.Task.IsCompleted)
+        await RunOnWebViewThread(() =>
         {
-            await Task.Delay(2000, ct);
-            if (await IsApiUsableAsync(apiUrl))
-                tcs.TrySetResult(true);
+            ShowWindow(_hwnd, SW_SHOW);
+            SetWindowText(_hwnd, "Fanbox - Complete login or challenge");
+            SetWindowPos(_hwnd, IntPtr.Zero, 100, 100, 1020, 780, SWP_NOZORDER);
+            _controller!.IsVisible = true;
+            _controller.Bounds = new Windows.Foundation.Rect(0, 0, 1000, 720);
+            _webView!.Navigate(pageUrl);
+            return Task.CompletedTask;
+        }).ConfigureAwait(false);
+
+        using var timeout = new CancellationTokenSource(ChallengeTimeout);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
+
+        try
+        {
+            while (!linked.Token.IsCancellationRequested)
+            {
+                await Task.Delay(2000, linked.Token).ConfigureAwait(false);
+                var usable = await RunOnWebViewThread(async () =>
+                    IsJsonSuccess(await FetchApiAsync(apiUrl, CancellationToken.None)))
+                    .ConfigureAwait(false);
+                if (usable)
+                    return true;
+            }
+        }
+        catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            await RunOnWebViewThread(() =>
+            {
+                _controller!.IsVisible = false;
+                ShowWindow(_hwnd, SW_HIDE);
+                return Task.CompletedTask;
+            }).ConfigureAwait(false);
         }
 
-        var result = await tcs.Task;
-        _controller.IsVisible = false;
-        ShowWindow(_hwnd, SW_HIDE);
-        return result;
+        return false;
     }
 
     private async Task<bool> IsApiUsableAsync(string apiUrl)

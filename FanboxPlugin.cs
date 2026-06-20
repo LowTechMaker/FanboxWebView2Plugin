@@ -163,7 +163,18 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
             if (key.CreatorId is null)
                 _host?.Log($"Fanbox WebView2 resolving post {key.PostId} with configured authors: {string.Join(", ", candidates)}");
 
-            var data = await _client!.FetchPostAsync(key, candidates, ct).ConfigureAwait(false);
+            var data = await _client!.FetchPostAsync(
+                key,
+                candidates,
+                ct,
+                retryOnFailure: key.CreatorId is not null).ConfigureAwait(false);
+
+            if (data is null)
+            {
+                _host?.Log($"Fanbox WebView2 fetch failed for post {key.PostId}, requesting user input.");
+                data = await RequestCreatorAndRetryAsync(key, candidates, ct).ConfigureAwait(false);
+            }
+
             if (data is null) return null;
 
             var entry = new FanboxMetadataCache.PostEntry(
@@ -271,6 +282,117 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         catch (Exception ex)
         {
             _host.Log($"Fanbox WebView2 failed to open author list: {ex.Message}");
+        }
+    }
+
+    private async Task<FanboxPostData?> RequestCreatorAndRetryAsync(
+        FanboxPostKey key,
+        IReadOnlyList<string> attemptedCreators,
+        CancellationToken ct)
+    {
+        FanboxPostKey? failedInput = null;
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            var userInput = await RequestCreatorFromUserAsync(key, attemptedCreators, failedInput, ct).ConfigureAwait(false);
+            if (userInput is null) return null;
+
+            var data = await _client!.FetchPostAsync(
+                userInput.Value,
+                [],
+                ct,
+                retryOnFailure: false).ConfigureAwait(false);
+            _host?.Log($"Fanbox WebView2 retry with creator '{userInput.Value.CreatorId}' for post {userInput.Value.PostId}: {(data is not null ? "success" : "failed")}");
+            if (data is not null)
+            {
+                AppendCreatorToAuthorList(userInput.Value.CreatorId!);
+                return data;
+            }
+
+            failedInput = userInput;
+        }
+
+        return null;
+    }
+
+    private async Task<FanboxPostKey?> RequestCreatorFromUserAsync(
+        FanboxPostKey key,
+        IReadOnlyList<string> attemptedCreators,
+        FanboxPostKey? failedInput,
+        CancellationToken ct)
+    {
+        if (_host is null) return null;
+
+        var attempted = GetAttemptedCreatorSummary(key, attemptedCreators);
+        var message = failedInput is not null
+            ? $"剛剛輸入的 {failedInput.Value.CreatorId} / post {failedInput.Value.PostId} 仍然找不到 metadata。\r\n請輸入正確的 Fanbox post 網址，或輸入 creator ID 後沿用 post {key.PostId}："
+            : attempted is null
+                ? $"Post {key.PostId} 無法自動辨識作者。請輸入該作者的 Fanbox creator ID 或頁面網址："
+                : $"Post {key.PostId} 無法用目前的 Fanbox 作者資訊取得 metadata。\r\n已嘗試：{attempted}\r\n請輸入正確的 Fanbox post 網址，或輸入 creator ID 後沿用這個 post id：";
+
+        var input = await _host.RequestInputAsync(
+            "Fanbox Creator",
+            message,
+            "creatorname",
+            ct).ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(input)) return null;
+
+        var parsedUrl = FanboxFilenameRules.TryParseUrl(input.Trim());
+        if (parsedUrl is not null)
+            return FanboxPostKey.Parse(parsedUrl.Id);
+
+        var parsed = FanboxAuthorSettings.ParseCreatorIds(input);
+        if (parsed.Count > 0) return new FanboxPostKey(parsed[0], key.PostId);
+
+        _host.Log($"Fanbox WebView2 user input '{input}' is not a valid creator id.");
+        return null;
+    }
+
+    private static string? GetAttemptedCreatorSummary(FanboxPostKey key, IReadOnlyList<string> attemptedCreators)
+    {
+        var creators = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(key.CreatorId) && seen.Add(key.CreatorId))
+            creators.Add(key.CreatorId);
+
+        foreach (var creator in attemptedCreators)
+            if (seen.Add(creator))
+                creators.Add(creator);
+
+        return creators.Count == 0 ? null : string.Join(", ", creators);
+    }
+
+    private void AppendCreatorToAuthorList(string creatorId)
+    {
+        if (_host is null) return;
+
+        if (LoadConfiguredCreators().Contains(creatorId, StringComparer.OrdinalIgnoreCase))
+        {
+            _host.Log($"Fanbox WebView2 creator '{creatorId}' is already in the author list.");
+            return;
+        }
+
+        var url = $"https://{creatorId}.fanbox.cc/";
+        var path = GetAuthorListPath();
+        try
+        {
+            if (!File.Exists(path))
+            {
+                File.WriteAllText(path,
+                    "# One Fanbox creator URL or ID per line.\r\n" +
+                    "# Examples:\r\n" +
+                    "# https://creatorname.fanbox.cc/\r\n" +
+                    "# https://www.fanbox.cc/@creatorname\r\n" +
+                    "# creatorname\r\n");
+            }
+
+            File.AppendAllText(path, url + "\r\n");
+            _host.Log($"Fanbox WebView2 added creator '{url}' to author list.");
+        }
+        catch (Exception ex)
+        {
+            _host.Log($"Fanbox WebView2 failed to save creator to author list: {ex.Message}");
         }
     }
 
