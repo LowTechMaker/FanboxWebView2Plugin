@@ -36,20 +36,25 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     private static readonly TimeSpan NavigationTimeout = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan ChallengeTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan IdleShutdownDelay = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20)];
 
     private readonly RateLimiter _rateLimiter;
     private readonly Action<string> _log;
     private readonly string _userDataFolder;
     private readonly SemaphoreSlim _initLock = new(1, 1);
+    private readonly object _lifetimeLock = new();
 
     private Windows.System.DispatcherQueueController? _dqController;
     private Windows.System.DispatcherQueue? _dq;
     private CoreWebView2Environment? _environment;
     private CoreWebView2Controller? _controller;
     private CoreWebView2? _webView;
+    private Timer? _idleShutdownTimer;
     private IntPtr _hwnd;
+    private int _activeOperations;
     private bool _initialized;
+    private bool _disposed;
 
     public FanboxWebView2Client(string storageDirectory, RateLimiter rateLimiter, Action<string> log)
     {
@@ -72,42 +77,50 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     public async Task<FanboxCreatorData?> FetchCreatorAsync(string creatorId, CancellationToken ct)
     {
-        for (var attempt = 0; ; attempt++)
+        BeginOperation();
+        try
         {
-            using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
-
-            try
+            for (var attempt = 0; ; attempt++)
             {
-                var json = await FetchJsonFromCreatorOriginAsync(
-                    creatorId,
-                    $"https://api.fanbox.cc/creator.get?creatorId={Uri.EscapeDataString(creatorId)}",
-                    ct).ConfigureAwait(false);
+                using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
 
-                if (json is not null)
-                    return FanboxApiModels.ParseCreator(json, creatorId);
-
-                if (attempt < RetryDelays.Length)
+                try
                 {
-                    _log($"Fanbox WebView2 creator fetch returned no data for {creatorId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
-                    continue;
-                }
+                    var json = await FetchJsonFromCreatorOriginAsync(
+                        creatorId,
+                        $"https://api.fanbox.cc/creator.get?creatorId={Uri.EscapeDataString(creatorId)}",
+                        ct).ConfigureAwait(false);
 
-                return null;
+                    if (json is not null)
+                        return FanboxApiModels.ParseCreator(json, creatorId);
+
+                    if (attempt < RetryDelays.Length)
+                    {
+                        _log($"Fanbox WebView2 creator fetch returned no data for {creatorId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                        await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    return null;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (attempt < RetryDelays.Length)
+                {
+                    _log($"Fanbox WebView2 creator fetch failed for {creatorId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    throw;
+                }
             }
-            catch (OperationCanceledException)
-            {
-                throw;
-            }
-            catch (Exception ex) when (attempt < RetryDelays.Length)
-            {
-                _log($"Fanbox WebView2 creator fetch failed for {creatorId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                throw;
-            }
+        }
+        finally
+        {
+            EndOperation();
         }
     }
 
@@ -117,48 +130,56 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         CancellationToken ct,
         bool retryOnFailure = true)
     {
-        var creators = BuildCreatorCandidates(key, creatorCandidates);
-        if (creators.Count == 0)
+        BeginOperation();
+        try
         {
-            _log($"Fanbox WebView2 cannot fetch post {key.PostId}: no creator id is known. Add creator URLs in plugin settings.");
-            return null;
-        }
-
-        for (var attempt = 0; ; attempt++)
-        {
-            using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
-
-            try
+            var creators = BuildCreatorCandidates(key, creatorCandidates);
+            if (creators.Count == 0)
             {
-                foreach (var creatorId in creators)
-                {
-                    var data = await FetchPostPageAsync(creatorId, key, ct).ConfigureAwait(false);
-                    if (data is not null)
-                        return data;
-                }
-
-                if (retryOnFailure && attempt < RetryDelays.Length)
-                {
-                    _log($"Fanbox WebView2 post fetch returned no data for {key.PostId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
-                    continue;
-                }
-
+                _log($"Fanbox WebView2 cannot fetch post {key.PostId}: no creator id is known. Add creator URLs in plugin settings.");
                 return null;
             }
-            catch (OperationCanceledException)
+
+            for (var attempt = 0; ; attempt++)
             {
-                throw;
+                using var lease = await _rateLimiter.AcquireAsync(ct).ConfigureAwait(false);
+
+                try
+                {
+                    foreach (var creatorId in creators)
+                    {
+                        var data = await FetchPostPageAsync(creatorId, key, ct).ConfigureAwait(false);
+                        if (data is not null)
+                            return data;
+                    }
+
+                    if (retryOnFailure && attempt < RetryDelays.Length)
+                    {
+                        _log($"Fanbox WebView2 post fetch returned no data for {key.PostId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                        await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    return null;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex) when (attempt < RetryDelays.Length)
+                {
+                    _log($"Fanbox WebView2 post fetch failed for {key.PostId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
+                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    throw;
+                }
             }
-            catch (Exception ex) when (attempt < RetryDelays.Length)
-            {
-                _log($"Fanbox WebView2 post fetch failed for {key.PostId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
-            }
-            catch (Exception)
-            {
-                throw;
-            }
+        }
+        finally
+        {
+            EndOperation();
         }
     }
 
@@ -581,6 +602,52 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         }
     }
 
+    private void BeginOperation()
+    {
+        lock (_lifetimeLock)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(nameof(FanboxWebView2Client));
+
+            _activeOperations++;
+            _idleShutdownTimer?.Dispose();
+            _idleShutdownTimer = null;
+        }
+    }
+
+    private void EndOperation()
+    {
+        lock (_lifetimeLock)
+        {
+            if (_activeOperations > 0)
+                _activeOperations--;
+
+            if (_activeOperations == 0 && _initialized && !_disposed)
+            {
+                _idleShutdownTimer?.Dispose();
+                _idleShutdownTimer = new Timer(
+                    _ => ShutdownIdleWebView(),
+                    null,
+                    IdleShutdownDelay,
+                    Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    private void ShutdownIdleWebView()
+    {
+        lock (_lifetimeLock)
+        {
+            if (_disposed || _activeOperations > 0 || !_initialized)
+                return;
+
+            _idleShutdownTimer?.Dispose();
+            _idleShutdownTimer = null;
+            ShutdownWebViewCore();
+            _log("Fanbox WebView2 closed after idle.");
+        }
+    }
+
     private Task RunOnWebViewThread(Func<Task> action)
     {
         var tcs = new TaskCompletionSource();
@@ -814,6 +881,22 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     public void Dispose()
     {
+        lock (_lifetimeLock)
+        {
+            if (_disposed)
+                return;
+
+            _disposed = true;
+            _idleShutdownTimer?.Dispose();
+            _idleShutdownTimer = null;
+            ShutdownWebViewCore();
+        }
+
+        _initLock.Dispose();
+    }
+
+    private void ShutdownWebViewCore()
+    {
         if (_dq is not null)
         {
             var tcs = new TaskCompletionSource();
@@ -829,15 +912,32 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             {
                 tcs.Task.Wait(TimeSpan.FromSeconds(5));
             }
+            else
+            {
+                _controller?.Close();
+                _controller = null;
+                _webView = null;
+                _environment = null;
+                DestroyHostWindow();
+            }
         }
         else
         {
             _controller?.Close();
+            _controller = null;
+            _webView = null;
+            _environment = null;
             DestroyHostWindow();
         }
 
-        _initLock.Dispose();
-        _dqController?.ShutdownQueueAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+        if (_dqController is not null)
+        {
+            _dqController.ShutdownQueueAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
+            _dqController = null;
+        }
+
+        _dq = null;
+        _initialized = false;
     }
 
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;

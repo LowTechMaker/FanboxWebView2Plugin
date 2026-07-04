@@ -18,6 +18,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
     private FanboxWebView2Client? _client;
     private FanboxMetadataCache? _cache;
     private RateLimiter? _rateLimiter;
+    private bool _webViewUnavailableLogged;
     private readonly ConcurrentDictionary<string, Lazy<Task<ArtworkInfo?>>> _artworkInFlight = new();
     private readonly ConcurrentDictionary<string, ArtworkInfo> _unsavedArtworkInfo = new(StringComparer.OrdinalIgnoreCase);
 
@@ -59,11 +60,6 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         _settings = PluginSettings.Load(host.StorageDirectory, host.Log);
         _cache = new FanboxMetadataCache(host.StorageDirectory, host.Log);
         _rateLimiter = new RateLimiter(MinRequestInterval, MaxJitter);
-
-        if (!FanboxWebView2Client.IsAvailable())
-            host.Log("Fanbox WebView2 runtime is not available.");
-
-        _client = new FanboxWebView2Client(host.StorageDirectory, _rateLimiter, host.Log);
     }
 
     public ParsedAuthor? TryParseFolderName(string folderName)
@@ -71,7 +67,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
 
     public Task<AuthorInfo?> GetAuthorInfoAsync(AuthorKey key, bool forceRefresh, CancellationToken ct)
     {
-        if (key.ProviderId != ProviderId || _client is null || _cache is null)
+        if (key.ProviderId != ProviderId || _cache is null)
             return Task.FromResult<AuthorInfo?>(null);
 
         if (!forceRefresh && _cache.FindByCreatorId(key.Id) is { } cached)
@@ -84,14 +80,17 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
                 cached.FetchedAt));
         }
 
-        return FetchAuthorAsync(key, ct);
+        var client = GetClient();
+        return client is null
+            ? Task.FromResult<AuthorInfo?>(null)
+            : FetchAuthorAsync(client, key, ct);
     }
 
-    private async Task<AuthorInfo?> FetchAuthorAsync(AuthorKey key, CancellationToken ct)
+    private async Task<AuthorInfo?> FetchAuthorAsync(FanboxWebView2Client client, AuthorKey key, CancellationToken ct)
     {
         try
         {
-            var creator = await _client!.FetchCreatorAsync(key.Id, ct).ConfigureAwait(false);
+            var creator = await client.FetchCreatorAsync(key.Id, ct).ConfigureAwait(false);
             return creator is null
                 ? null
                 : new AuthorInfo(key, creator.Name, null, GetProfileUrl(key), DateTimeOffset.UtcNow);
@@ -136,7 +135,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         CancellationToken ct,
         bool saveToLocalCache = true)
     {
-        if (_client is null || _cache is null || id.ProviderId != ProviderId)
+        if (_cache is null || id.ProviderId != ProviderId)
             return Task.FromResult<ArtworkInfo?>(null);
 
         if (saveToLocalCache && _unsavedArtworkInfo.TryRemove(id.Id, out var unsaved))
@@ -145,13 +144,18 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         if (_cache.TryGetPost(id.Id, out var cached))
             return Task.FromResult<ArtworkInfo?>(FanboxMetadataCache.ToArtworkInfo(id, cached, isSavedLocally: true));
 
+        var client = GetClient();
+        if (client is null)
+            return Task.FromResult<ArtworkInfo?>(null);
+
         var inFlightKey = $"{id.Id}:{saveToLocalCache}";
         var lazy = _artworkInFlight.GetOrAdd(inFlightKey, _ => new Lazy<Task<ArtworkInfo?>>(
-            () => FetchArtworkAsync(id, saveToLocalCache, ct)));
+            () => FetchArtworkAsync(client, id, saveToLocalCache, ct)));
         return lazy.Value;
     }
 
     private async Task<ArtworkInfo?> FetchArtworkAsync(
+        FanboxWebView2Client client,
         ArtworkId id,
         bool saveToLocalCache,
         CancellationToken ct)
@@ -163,7 +167,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
             if (key.CreatorId is null)
                 _host?.Log($"Fanbox WebView2 resolving post {key.PostId} with configured authors: {string.Join(", ", candidates)}");
 
-            var data = await _client!.FetchPostAsync(
+            var data = await client.FetchPostAsync(
                 key,
                 candidates,
                 ct,
@@ -172,7 +176,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
             if (data is null)
             {
                 _host?.Log($"Fanbox WebView2 fetch failed for post {key.PostId}, requesting user input.");
-                data = await RequestCreatorAndRetryAsync(key, candidates, ct).ConfigureAwait(false);
+                data = await RequestCreatorAndRetryAsync(client, key, candidates, ct).ConfigureAwait(false);
             }
 
             if (data is null) return null;
@@ -286,6 +290,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
     }
 
     private async Task<FanboxPostData?> RequestCreatorAndRetryAsync(
+        FanboxWebView2Client client,
         FanboxPostKey key,
         IReadOnlyList<string> attemptedCreators,
         CancellationToken ct)
@@ -296,7 +301,7 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
             var userInput = await RequestCreatorFromUserAsync(key, attemptedCreators, failedInput, ct).ConfigureAwait(false);
             if (userInput is null) return null;
 
-            var data = await _client!.FetchPostAsync(
+            var data = await client.FetchPostAsync(
                 userInput.Value,
                 [],
                 ct,
@@ -398,6 +403,29 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
 
     private string GetAuthorListPath()
         => Path.Combine(_host!.StorageDirectory, "fanbox-authors.txt");
+
+    private FanboxWebView2Client? GetClient()
+    {
+        if (_client is not null)
+            return _client;
+
+        if (_host is null || _rateLimiter is null)
+            return null;
+
+        if (!FanboxWebView2Client.IsAvailable())
+        {
+            if (!_webViewUnavailableLogged)
+            {
+                _host.Log("Fanbox WebView2 runtime is not available.");
+                _webViewUnavailableLogged = true;
+            }
+
+            return null;
+        }
+
+        _client = new FanboxWebView2Client(_host.StorageDirectory, _rateLimiter, _host.Log);
+        return _client;
+    }
 
     public void Dispose()
     {
