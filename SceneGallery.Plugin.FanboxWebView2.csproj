@@ -22,7 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.1.3" ExcludeAssets="runtime" PrivateAssets="none" Private="false" />
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.2.0" ExcludeAssets="runtime" PrivateAssets="none" Private="false" />
   </ItemGroup>
 
   <PropertyGroup>
