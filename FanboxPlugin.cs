@@ -150,8 +150,8 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
 
         var inFlightKey = $"{id.Id}:{saveToLocalCache}";
         var lazy = _artworkInFlight.GetOrAdd(inFlightKey, _ => new Lazy<Task<ArtworkInfo?>>(
-            () => FetchArtworkAsync(client, id, saveToLocalCache, ct)));
-        return lazy.Value;
+            () => FetchArtworkAsync(client, id, saveToLocalCache, CancellationToken.None)));
+        return lazy.Value.WaitAsync(ct);
     }
 
     private async Task<ArtworkInfo?> FetchArtworkAsync(

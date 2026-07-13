@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Text.Json;
@@ -37,6 +38,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
     private static readonly TimeSpan NavigationTimeout = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan ChallengeTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan IdleShutdownDelay = TimeSpan.FromMinutes(1);
+    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20)];
 
     private readonly RateLimiter _rateLimiter;
@@ -576,6 +578,12 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         {
             if (_initialized) return;
 
+            lock (_lifetimeLock)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FanboxWebView2Client));
+            }
+
             _dqController = Windows.System.DispatcherQueueController.CreateOnDedicatedThread();
             _dq = _dqController.DispatcherQueue;
 
@@ -593,8 +601,31 @@ internal sealed partial class FanboxWebView2Client : IDisposable
                 _controller.IsVisible = false;
             }).ConfigureAwait(false);
 
-            _initialized = true;
+            lock (_lifetimeLock)
+            {
+                if (_disposed)
+                    throw new ObjectDisposedException(nameof(FanboxWebView2Client));
+
+                _initialized = true;
+            }
+
             _log("Fanbox WebView2 initialized.");
+        }
+        catch
+        {
+            try
+            {
+                lock (_lifetimeLock)
+                {
+                    ShutdownWebViewCore();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log($"Fanbox WebView2 initialization rollback failed: {ex.Message}");
+            }
+
+            throw;
         }
         finally
         {
@@ -622,7 +653,12 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             if (_activeOperations > 0)
                 _activeOperations--;
 
-            if (_activeOperations == 0 && _initialized && !_disposed)
+            if (_activeOperations != 0)
+                return;
+
+            Monitor.PulseAll(_lifetimeLock);
+
+            if (_initialized && !_disposed)
             {
                 _idleShutdownTimer?.Dispose();
                 _idleShutdownTimer = new Timer(
@@ -715,8 +751,6 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     private async Task<FetchResult> FetchApiAsync(string apiUrl, CancellationToken ct)
     {
-        using var cancelReg = ct.Register(() => { });
-
         var apiUrlLiteral = JsonSerializer.Serialize(apiUrl);
         var script = $$"""
             (async () => {
@@ -751,12 +785,36 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             })();
             """;
 
-        var scriptResult = await _webView!.ExecuteScriptAsync(script);
+        var scriptTask = _webView!.ExecuteScriptAsync(script).AsTask();
+        string scriptResult;
+        try
+        {
+            scriptResult = await scriptTask.WaitAsync(ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            ObserveAbandonedScript(scriptTask, apiUrl);
+            throw;
+        }
+
         var resultJson = UnwrapScriptResult(scriptResult);
         return JsonSerializer.Deserialize<FetchResult>(resultJson, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,
         }) ?? new FetchResult(false, 0, null, "No result");
+    }
+
+    private void ObserveAbandonedScript(Task scriptTask, string apiUrl)
+    {
+        _ = scriptTask.ContinueWith(
+            completed =>
+            {
+                var error = completed.Exception!.GetBaseException();
+                _log($"Fanbox WebView2 API script failed after its caller stopped waiting for {apiUrl}: {error.Message}");
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task<FetchResult> FetchApiViaNavigationAsync(
@@ -781,7 +839,19 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             ]);
             var request = _environment!.CreateWebResourceRequest(apiUrl, "GET", null, headers);
             _webView.NavigateWithWebResourceRequest(request);
-            var args = await tcs.Task;
+            CoreWebView2NavigationCompletedEventArgs args;
+            try
+            {
+                args = await tcs.Task.WaitAsync(NavigationTimeout, ct);
+            }
+            catch (TimeoutException)
+            {
+                return new FetchResult(
+                    false,
+                    0,
+                    null,
+                    $"Navigation timed out after {NavigationTimeout.TotalSeconds:0} seconds.");
+            }
 
             if (!args.IsSuccess)
                 return new FetchResult(false, 0, null, $"Navigation failed: {args.WebErrorStatus}");
@@ -845,7 +915,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             {
                 await Task.Delay(2000, linked.Token).ConfigureAwait(false);
                 var usable = await RunOnWebViewThread(async () =>
-                    IsJsonSuccess(await FetchApiAsync(apiUrl, CancellationToken.None)))
+                    IsJsonSuccess(await FetchApiAsync(apiUrl, linked.Token)))
                     .ConfigureAwait(false);
                 if (usable)
                     return true;
@@ -853,6 +923,14 @@ internal sealed partial class FanboxWebView2Client : IDisposable
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
         {
+            _log($"Fanbox WebView2 browser challenge timed out after {ChallengeTimeout.TotalMinutes:0} minutes.");
+        }
+        catch (OperationCanceledException ex) when (ct.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(
+                "Fanbox WebView2 browser challenge was canceled by the caller.",
+                ex,
+                ct);
         }
         finally
         {
@@ -881,6 +959,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     public void Dispose()
     {
+        var operationsDrained = false;
         lock (_lifetimeLock)
         {
             if (_disposed)
@@ -889,10 +968,35 @@ internal sealed partial class FanboxWebView2Client : IDisposable
             _disposed = true;
             _idleShutdownTimer?.Dispose();
             _idleShutdownTimer = null;
+
+            operationsDrained = WaitForActiveOperationsToDrain();
+            if (!operationsDrained)
+            {
+                _log(
+                    $"Fanbox WebView2 disposal timed out after {DisposeDrainTimeout.TotalSeconds:0} seconds " +
+                    $"with {_activeOperations} active operation(s); forcing shutdown.");
+            }
+
             ShutdownWebViewCore();
         }
 
-        _initLock.Dispose();
+        if (operationsDrained)
+            _initLock.Dispose();
+    }
+
+    private bool WaitForActiveOperationsToDrain()
+    {
+        Debug.Assert(Monitor.IsEntered(_lifetimeLock));
+
+        var stopwatch = Stopwatch.StartNew();
+        while (_activeOperations > 0)
+        {
+            var remaining = DisposeDrainTimeout - stopwatch.Elapsed;
+            if (remaining <= TimeSpan.Zero || !Monitor.Wait(_lifetimeLock, remaining))
+                return false;
+        }
+
+        return true;
     }
 
     private void ShutdownWebViewCore()
