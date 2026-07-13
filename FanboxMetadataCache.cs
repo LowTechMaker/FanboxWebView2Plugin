@@ -17,17 +17,32 @@ internal sealed class FanboxMetadataCache : IDisposable
         DateTimeOffset FetchedAt);
 
     private static readonly TimeSpan SaveDebounce = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<string, PostEntry> _posts = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _path;
     private readonly Action<string> _log;
     private readonly Timer _saveTimer;
     private readonly Lock _saveLock = new();
-    private volatile bool _dirty;
+    private readonly Action<string, Action<Stream>> _writeAtomically;
+    private bool _dirty;
+    private bool _disposed;
+    private long _generation;
+    private TimeSpan _retryDelay;
 
     public FanboxMetadataCache(string storageDirectory, Action<string> log)
+        : this(storageDirectory, log, WriteAtomically)
+    {
+    }
+
+    internal FanboxMetadataCache(
+        string storageDirectory,
+        Action<string> log,
+        Action<string, Action<Stream>> writeAtomically)
     {
         _path = Path.Combine(storageDirectory, "webview2-metadata-cache.json");
         _log = log;
+        _writeAtomically = writeAtomically;
         _saveTimer = new Timer(_ => Flush(), null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         Load();
     }
@@ -40,8 +55,7 @@ internal sealed class FanboxMetadataCache : IDisposable
         _posts[requestedKey.StableId] = entry;
         _posts[new FanboxPostKey(entry.CreatorId, entry.PostId).StableId] = entry;
         _posts[entry.PostId] = entry;
-        _dirty = true;
-        _saveTimer.Change(SaveDebounce, Timeout.InfiniteTimeSpan);
+        MarkDirty();
     }
 
     public PostEntry? FindByCreatorId(string creatorId)
@@ -50,8 +64,25 @@ internal sealed class FanboxMetadataCache : IDisposable
     public void Clear()
     {
         _posts.Clear();
-        _dirty = true;
-        _saveTimer.Change(SaveDebounce, Timeout.InfiniteTimeSpan);
+        MarkDirty();
+    }
+
+    internal bool IsDirty
+    {
+        get
+        {
+            lock (_saveLock)
+                return _dirty;
+        }
+    }
+
+    internal TimeSpan RetryDelay
+    {
+        get
+        {
+            lock (_saveLock)
+                return _retryDelay;
+        }
     }
 
     public static ArtworkInfo ToArtworkInfo(ArtworkId id, PostEntry entry, bool isSavedLocally)
@@ -83,29 +114,72 @@ internal sealed class FanboxMetadataCache : IDisposable
         }
     }
 
-    private void Flush()
+    private void MarkDirty()
     {
-        if (!_dirty) return;
-        _dirty = false;
-        try
+        Interlocked.Increment(ref _generation);
+        lock (_saveLock)
         {
-            lock (_saveLock)
+            _dirty = true;
+            ScheduleFlush(SaveDebounce);
+        }
+    }
+
+    internal void Flush()
+    {
+        lock (_saveLock)
+        {
+            if (!_dirty) return;
+
+            var generation = Volatile.Read(ref _generation);
+            try
             {
-                var temp = _path + ".tmp";
-                using (var stream = File.Create(temp))
-                    JsonSerializer.Serialize(stream, _posts);
-                File.Move(temp, _path, overwrite: true);
+                _writeAtomically(_path, stream => JsonSerializer.Serialize(stream, _posts));
+                _retryDelay = TimeSpan.Zero;
+                if (generation == Volatile.Read(ref _generation))
+                {
+                    _dirty = false;
+                }
+                else
+                {
+                    _dirty = true;
+                    ScheduleFlush(SaveDebounce);
+                }
+            }
+            catch (Exception ex)
+            {
+                _dirty = true;
+                _retryDelay = _retryDelay == TimeSpan.Zero
+                    ? InitialRetryDelay
+                    : TimeSpan.FromTicks(Math.Min(_retryDelay.Ticks * 2, MaxRetryDelay.Ticks));
+                ScheduleFlush(_retryDelay);
+                _log($"Fanbox WebView2 metadata cache save failed: {ex.Message}");
             }
         }
-        catch (Exception ex)
-        {
-            _log($"Fanbox WebView2 metadata cache save failed: {ex.Message}");
-        }
+    }
+
+    private void ScheduleFlush(TimeSpan delay)
+    {
+        if (!_disposed)
+            _saveTimer.Change(delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private static void WriteAtomically(string path, Action<Stream> serialize)
+    {
+        var tempPath = path + ".tmp";
+        using (var stream = File.Create(tempPath))
+            serialize(stream);
+        File.Move(tempPath, path, overwrite: true);
     }
 
     public void Dispose()
     {
-        _saveTimer.Dispose();
+        lock (_saveLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _saveTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }
         Flush();
+        _saveTimer.Dispose();
     }
 }

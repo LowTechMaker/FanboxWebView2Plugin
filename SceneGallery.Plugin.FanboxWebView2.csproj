@@ -9,6 +9,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
     <SceneGalleryAppDir Condition="'$(SceneGalleryAppDir)' == ''">$(MSBuildThisFileDirectory)..\KoikatsuSceneGallery</SceneGalleryAppDir>
+    <DefaultItemExcludes>$(DefaultItemExcludes);SceneGallery.Plugin.FanboxWebView2.Tests\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup Condition="Exists('$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj')">
@@ -23,6 +24,10 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.1.3" ExcludeAssets="runtime" PrivateAssets="none" Private="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="SceneGallery.Plugin.FanboxWebView2.Tests" />
   </ItemGroup>
 
   <PropertyGroup>
