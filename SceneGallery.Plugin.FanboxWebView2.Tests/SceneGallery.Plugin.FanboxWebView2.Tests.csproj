@@ -5,12 +5,12 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
-    <SceneGalleryAppDir Condition="'$(SceneGalleryAppDir)' == ''">$(MSBuildThisFileDirectory)..\..\KoikatsuSceneGallery</SceneGalleryAppDir>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="SceneGallery.PluginSdk" Version="1.0.0" PrivateAssets="all" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
   </ItemGroup>
@@ -22,15 +22,5 @@
   <ItemGroup>
     <ProjectReference Include="..\SceneGallery.Plugin.FanboxWebView2.csproj"
                       AdditionalProperties="DeployPluginToApp=false" />
-  </ItemGroup>
-
-  <ItemGroup Condition="Exists('$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj')">
-    <ProjectReference Include="$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj" />
-  </ItemGroup>
-
-  <ItemGroup Condition="!Exists('$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj')">
-    <Reference Include="SceneGallery.PluginSdk">
-      <HintPath>..\lib\SceneGallery.PluginSdk.dll</HintPath>
-    </Reference>
   </ItemGroup>
 </Project>

@@ -12,17 +12,8 @@
     <DefaultItemExcludes>$(DefaultItemExcludes);SceneGallery.Plugin.FanboxWebView2.Tests\**</DefaultItemExcludes>
   </PropertyGroup>
 
-  <ItemGroup Condition="Exists('$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj')">
-    <ProjectReference Include="$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj" Private="false" />
-  </ItemGroup>
-
-  <ItemGroup Condition="!Exists('$(SceneGalleryAppDir)\PluginSdk\SceneGallery.PluginSdk.csproj')">
-    <Reference Include="SceneGallery.PluginSdk" Private="false">
-      <HintPath>lib\SceneGallery.PluginSdk.dll</HintPath>
-    </Reference>
-  </ItemGroup>
-
   <ItemGroup>
+    <PackageReference Include="SceneGallery.PluginSdk" Version="1.0.0" ExcludeAssets="runtime" PrivateAssets="all" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.1.3" ExcludeAssets="runtime" PrivateAssets="none" Private="false" />
   </ItemGroup>
 
