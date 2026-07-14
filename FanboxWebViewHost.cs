@@ -8,7 +8,7 @@ namespace SceneGallery.Plugin.FanboxWebView2;
 internal sealed partial class FanboxWebViewHost : IDisposable
 {
     private static readonly TimeSpan IdleShutdownDelay = TimeSpan.FromMinutes(1);
-    private static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(10);
 
     private readonly Action<string> _log;
     private readonly string _userDataFolder;
@@ -183,6 +183,9 @@ internal sealed partial class FanboxWebViewHost : IDisposable
     }
 
     public void Dispose()
+        => Dispose(DisposeDrainTimeout);
+
+    internal void Dispose(TimeSpan remainingTime)
     {
         var operationsDrained = false;
         lock (_lifetimeLock)
@@ -194,7 +197,7 @@ internal sealed partial class FanboxWebViewHost : IDisposable
             _idleShutdownTimer?.Dispose();
             _idleShutdownTimer = null;
 
-            operationsDrained = WaitForActiveOperationsToDrain();
+            operationsDrained = WaitForActiveOperationsToDrain(remainingTime);
             if (!operationsDrained)
             {
                 _log(
@@ -266,14 +269,19 @@ internal sealed partial class FanboxWebViewHost : IDisposable
         return tcs.Task;
     }
 
-    private bool WaitForActiveOperationsToDrain()
+    private bool WaitForActiveOperationsToDrain(TimeSpan timeout)
     {
         Debug.Assert(Monitor.IsEntered(_lifetimeLock));
+
+        if (_activeOperations == 0)
+            return true;
+        if (timeout <= TimeSpan.Zero)
+            return false;
 
         var stopwatch = Stopwatch.StartNew();
         while (_activeOperations > 0)
         {
-            var remaining = DisposeDrainTimeout - stopwatch.Elapsed;
+            var remaining = timeout - stopwatch.Elapsed;
             if (remaining <= TimeSpan.Zero || !Monitor.Wait(_lifetimeLock, remaining))
                 return false;
         }

@@ -25,4 +25,7 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     public void Dispose()
         => _host.Dispose();
+
+    internal void Dispose(TimeSpan remainingTime)
+        => _host.Dispose(remainingTime);
 }

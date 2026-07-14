@@ -19,8 +19,20 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
     private FanboxMetadataCache? _cache;
     private RateLimiter? _rateLimiter;
     private bool _webViewUnavailableLogged;
+    private bool _clientDisposalStarted;
+    private readonly object _clientLock = new();
+    private readonly FanboxPluginOperationDrain _operationDrain;
     private readonly ConcurrentDictionary<string, Lazy<Task<ArtworkInfo?>>> _artworkInFlight = new();
     private readonly ConcurrentDictionary<string, ArtworkInfo> _unsavedArtworkInfo = new(StringComparer.OrdinalIgnoreCase);
+
+    public FanboxPlugin()
+    {
+        _operationDrain = new FanboxPluginOperationDrain(
+            FanboxWebViewHost.DisposeDrainTimeout,
+            DisposeClient,
+            DisposeCache,
+            LogDrainTimeout);
+    }
 
     public string Name => "Fanbox";
 
@@ -67,6 +79,9 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
 
     public Task<AuthorInfo?> GetAuthorInfoAsync(AuthorKey key, bool forceRefresh, CancellationToken ct)
     {
+        if (_operationDrain.IsDisposing)
+            return Task.FromException<AuthorInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)));
+
         if (key.ProviderId != ProviderId || _cache is null)
             return Task.FromResult<AuthorInfo?>(null);
 
@@ -135,6 +150,9 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         CancellationToken ct,
         bool saveToLocalCache = true)
     {
+        if (_operationDrain.IsDisposing)
+            return Task.FromException<ArtworkInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)));
+
         if (_cache is null || id.ProviderId != ProviderId)
             return Task.FromResult<ArtworkInfo?>(null);
 
@@ -144,14 +162,29 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         if (_cache.TryGetPost(id.Id, out var cached))
             return Task.FromResult<ArtworkInfo?>(FanboxMetadataCache.ToArtworkInfo(id, cached, isSavedLocally: true));
 
-        var client = GetClient();
-        if (client is null)
-            return Task.FromResult<ArtworkInfo?>(null);
-
         var inFlightKey = $"{id.Id}:{saveToLocalCache}";
         var lazy = _artworkInFlight.GetOrAdd(inFlightKey, _ => new Lazy<Task<ArtworkInfo?>>(
-            () => FetchArtworkAsync(client, id, saveToLocalCache, CancellationToken.None)));
+            () => _operationDrain.RunProducerAsync(
+                () => ProduceArtworkAsync(id, saveToLocalCache, CancellationToken.None))));
         return lazy.Value.WaitAsync(ct);
+    }
+
+    private async Task<ArtworkInfo?> ProduceArtworkAsync(
+        ArtworkId id,
+        bool saveToLocalCache,
+        CancellationToken ct)
+    {
+        try
+        {
+            var client = GetClient();
+            return client is null
+                ? null
+                : await FetchArtworkAsync(client, id, saveToLocalCache, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _artworkInFlight.TryRemove($"{id.Id}:{saveToLocalCache}", out _);
+        }
     }
 
     private async Task<ArtworkInfo?> FetchArtworkAsync(
@@ -207,10 +240,6 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
         {
             _host?.Log($"Fanbox WebView2 post fetch failed for {id.Id}: {ex.Message}");
             return null;
-        }
-        finally
-        {
-            _artworkInFlight.TryRemove($"{id.Id}:{saveToLocalCache}", out _);
         }
     }
 
@@ -406,30 +435,50 @@ public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, I
 
     private FanboxWebView2Client? GetClient()
     {
-        if (_client is not null)
-            return _client;
-
-        if (_host is null || _rateLimiter is null)
-            return null;
-
-        if (!FanboxWebView2Client.IsAvailable())
+        lock (_clientLock)
         {
-            if (!_webViewUnavailableLogged)
+            if (_clientDisposalStarted)
+                throw new ObjectDisposedException(nameof(FanboxPlugin));
+
+            if (_client is not null)
+                return _client;
+
+            if (_host is null || _rateLimiter is null)
+                return null;
+
+            if (!FanboxWebView2Client.IsAvailable())
             {
-                _host.Log("Fanbox WebView2 runtime is not available.");
-                _webViewUnavailableLogged = true;
+                if (!_webViewUnavailableLogged)
+                {
+                    _host.Log("Fanbox WebView2 runtime is not available.");
+                    _webViewUnavailableLogged = true;
+                }
+
+                return null;
             }
 
-            return null;
+            _client = new FanboxWebView2Client(_host.StorageDirectory, _rateLimiter, _host.Log);
+            return _client;
         }
-
-        _client = new FanboxWebView2Client(_host.StorageDirectory, _rateLimiter, _host.Log);
-        return _client;
     }
 
     public void Dispose()
+        => _operationDrain.Dispose();
+
+    private void DisposeClient(TimeSpan remainingTime)
     {
-        _cache?.Dispose();
-        _client?.Dispose();
+        lock (_clientLock)
+        {
+            _clientDisposalStarted = true;
+            _client?.Dispose(remainingTime);
+        }
     }
+
+    private void DisposeCache()
+        => _cache?.Dispose();
+
+    private void LogDrainTimeout(int activeProducerCount)
+        => _host?.Log(
+            $"Fanbox plugin disposal timed out after {FanboxWebViewHost.DisposeDrainTimeout.TotalSeconds:0} seconds " +
+            $"with {activeProducerCount} active producer(s); deferring cache disposal.");
 }
