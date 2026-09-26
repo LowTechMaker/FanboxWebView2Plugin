@@ -33,7 +33,7 @@ Common 0.2.0 尚未遠端發佈時，本機使用主程式已打包的 `artifact
 rtk pwsh -NoProfile -File ./eng/Verify-Plugin.ps1 -NuGetConfig ../KoikatsuSceneGallery/eng/PackageValidation/NuGet.config -ArtifactsPath ../validation/plugin-refactor-20260922/fanbox-build -PackagesPath ../validation/plugin-refactor-20260922/fanbox-packages
 ```
 
-首次驗證須使用空的 isolated package cache；後續相同目錄可作日常增量檢查。先發佈/授權 Common 0.2.0 套件，再切正式 remote-only CI；本次未自行發佈套件或插件。
+首次驗證須使用空的 isolated package cache；後續相同目錄可作日常增量檢查。先發佈/授權 Common 0.2.0 套件，再切正式 remote-only CI；2026-09-22 重構驗證階段尚未發佈套件或插件，正式結果見下方發布記錄。
 
 ## 行為修正與證據（2026-09-22）
 
@@ -61,4 +61,6 @@ rtk pwsh -NoProfile -File ./eng/Verify-Plugin.ps1 -NuGetConfig ../KoikatsuSceneG
 
 使用者已授權提交、推送與插件新版發布。遠端 `master` 與本地基線 `df99d7c` 一致，現有最新 Release 為 `0.0.4`；下一版採 `v0.0.5` tag。Release workflow 接受 `v*`，會將 tag 轉為 DLL 版本 `0.0.5` 與資產名稱 `SceneGallery.Plugin.Fanbox-0.0.5.dll`。以 `-Version 0.0.5`、明確 local-feed config、隔離輸出重跑 [驗證入口](eng/Verify-Plugin.ps1)：103/103 通過，package/正式輸出/文件檢查通過；結果保存在 workspace `validation/release-20260927/fanbox-build-serial`。此輪沙箱需將 process APPDATA 指向隔離目錄並停用 Roslyn shared compilation，避免使用者 NuGet.Config 權限及並行編譯檔案存取錯誤。
 
-遠端發布順序仍是先 SDK 1.3.0、Common/Secrets 0.2.0，再推送插件 commit 與 tag；遠端 CI/Release 結果須發布後重新核對。`.claude/` 為工作樹中的無關目錄，不納入此次提交或發布。
+遠端已先發佈 SDK 1.3.0、Common/Secrets 0.2.0，再推送本插件提交 `8c08ee671def976a38cf6cf75e00e38b36e25913`。正式 GitHub Packages 還原與驗證的 [Build CI](https://github.com/LowTechMaker/FanboxWebView2Plugin/actions/runs/36270008443) 成功；其後 `v0.0.5` annotated tag 指向該提交，[Release CI](https://github.com/LowTechMaker/FanboxWebView2Plugin/actions/runs/36270133018) 再次驗證、打包與建立 [GitHub Release](https://github.com/LowTechMaker/FanboxWebView2Plugin/releases/tag/v0.0.5)，均成功。發布的 `SceneGallery.Plugin.Fanbox-0.0.5.dll` 為 162816 bytes，GitHub asset SHA256 為 `6c5d71f3c3fc101660cf838251560b4a18ec9054b5ebbe200f7f9b5531bd62cf`。
+
+以公開宿主 v0.4.0 Release ZIP 中實際 SDK DLL 對候選插件作獨立載入 smoke：15 個 SDK 型別及 14 個成員引用均可解析，能建立 `IPlugin` 實例，回報 Name=`Fanbox`、Version=`0.0.5`。此檢查沒有執行 WebView 導覽或登入；上列人工驗證仍未完成。此文件的結果補記提交位於發版 tag 之後，tag 保持指向已通過 Release CI 的程式提交。`.claude/` 為工作樹中的無關目錄，不納入提交或發布。
