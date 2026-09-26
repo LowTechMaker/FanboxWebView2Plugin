@@ -5,13 +5,14 @@ using Microsoft.Web.WebView2.Core;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
-internal sealed partial class FanboxWebViewHost : IDisposable
+internal sealed partial class FanboxWebViewHost : IFanboxWebViewHost, IDisposable
 {
     private static readonly TimeSpan IdleShutdownDelay = TimeSpan.FromMinutes(1);
     internal static readonly TimeSpan DisposeDrainTimeout = TimeSpan.FromSeconds(10);
 
     private readonly Action<string> _log;
     private readonly string _userDataFolder;
+    private readonly Func<Task>? _shutdownOverride;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private readonly object _lifetimeLock = new();
 
@@ -25,12 +26,16 @@ internal sealed partial class FanboxWebViewHost : IDisposable
     private int _activeOperations;
     private bool _initialized;
     private bool _disposed;
+    private TaskCompletionSource? _disposeCompletion;
 
     internal FanboxWebViewHost(string storageDirectory, Action<string> log)
     {
         _log = log;
         _userDataFolder = Path.Combine(storageDirectory, "fanbox-webview2-profile");
     }
+
+    internal FanboxWebViewHost(string storageDirectory, Action<string> log, Func<Task> shutdown)
+        : this(storageDirectory, log) => _shutdownOverride = shutdown;
 
     internal static bool IsAvailable()
     {
@@ -44,29 +49,24 @@ internal sealed partial class FanboxWebViewHost : IDisposable
         }
     }
 
-    internal async Task EnsureInitializedAsync()
+    public async Task EnsureInitializedAsync()
     {
-        if (_initialized) return;
         await _initLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_initialized) return;
-
             lock (_lifetimeLock)
             {
-                if (_disposed)
-                    throw new ObjectDisposedException(nameof(FanboxWebView2Client));
+                ObjectDisposedException.ThrowIf(_disposed, nameof(FanboxWebView2Client));
+                if (_initialized) return;
             }
 
             _dqController = Windows.System.DispatcherQueueController.CreateOnDedicatedThread();
             _dq = _dqController.DispatcherQueue;
-
             await RunOnDispatcherThread(async () =>
             {
                 _hwnd = CreateHostWindow();
                 if (_hwnd == IntPtr.Zero)
                     throw new InvalidOperationException("Failed to create Fanbox WebView2 host window.");
-
                 var options = new CoreWebView2EnvironmentOptions();
                 _environment = await CoreWebView2Environment.CreateWithOptionsAsync(string.Empty, _userDataFolder, options);
                 _controller = await _environment.CreateCoreWebView2ControllerAsync(CoreWebView2ControllerWindowReference.CreateFromWindowHandle((ulong)_hwnd));
@@ -74,37 +74,20 @@ internal sealed partial class FanboxWebViewHost : IDisposable
                 _controller.Bounds = new Windows.Foundation.Rect(0, 0, 1000, 720);
                 _controller.IsVisible = false;
             }).ConfigureAwait(false);
-
             lock (_lifetimeLock)
             {
-                if (_disposed)
-                    throw new ObjectDisposedException(nameof(FanboxWebView2Client));
-
+                ObjectDisposedException.ThrowIf(_disposed, nameof(FanboxWebView2Client));
                 _initialized = true;
             }
-
             _log("Fanbox WebView2 initialized.");
         }
         catch
         {
-            try
-            {
-                lock (_lifetimeLock)
-                {
-                    ShutdownWebViewCore();
-                }
-            }
-            catch (Exception ex)
-            {
-                _log($"Fanbox WebView2 initialization rollback failed: {ex.Message}");
-            }
-
+            try { await ShutdownSessionAsync().ConfigureAwait(false); }
+            catch (Exception ex) { _log($"Fanbox WebView2 initialization rollback failed: {ex.Message}"); }
             throw;
         }
-        finally
-        {
-            _initLock.Release();
-        }
+        finally { _initLock.Release(); }
     }
 
     internal void BeginOperation()
@@ -144,16 +127,28 @@ internal sealed partial class FanboxWebViewHost : IDisposable
         }
     }
 
-    internal Task RunOnWebViewThread(Func<CoreWebView2, Task> action)
-        => RunOnDispatcherThread(() => action(_webView!));
+    public Task RunOnWebViewThread(Func<CoreWebView2, Task> action)
+    {
+        var webView = GetWebView();
+        return RunOnDispatcherThread(() => action(webView));
+    }
 
-    internal Task<T> RunOnWebViewThread<T>(Func<CoreWebView2, Task<T>> action)
-        => RunOnDispatcherThread(() => action(_webView!));
+    public Task<T> RunOnWebViewThread<T>(Func<CoreWebView2, Task<T>> action)
+    {
+        var webView = GetWebView();
+        return RunOnDispatcherThread(() => action(webView));
+    }
 
-    internal CoreWebView2WebResourceRequest CreateWebResourceGetRequest(string url, string headers)
+    private CoreWebView2 GetWebView()
+    {
+        lock (_lifetimeLock)
+            return _webView ?? throw new ObjectDisposedException(nameof(FanboxWebView2Client));
+    }
+
+    public CoreWebView2WebResourceRequest CreateWebResourceGetRequest(string url, string headers)
         => _environment!.CreateWebResourceRequest(url, "GET", null, headers);
 
-    internal Task ShowChallengeWindowAsync(string pageUrl)
+    public Task ShowChallengeWindowAsync(string pageUrl)
         => RunOnDispatcherThread(() =>
         {
             ShowWindow(_hwnd, SW_SHOW);
@@ -165,7 +160,7 @@ internal sealed partial class FanboxWebViewHost : IDisposable
             return Task.CompletedTask;
         });
 
-    internal Task HideChallengeWindowAsync()
+    public Task HideChallengeWindowAsync()
         => RunOnDispatcherThread(() =>
         {
             _controller!.IsVisible = false;
@@ -182,53 +177,85 @@ internal sealed partial class FanboxWebViewHost : IDisposable
         return trimmed;
     }
 
-    public void Dispose()
-        => Dispose(DisposeDrainTimeout);
+    public void Dispose() => Dispose(DisposeDrainTimeout);
 
     internal void Dispose(TimeSpan remainingTime)
     {
-        var operationsDrained = false;
+        var deadline = new DisposalDeadline(remainingTime);
+        var completion = BeginDisposeCore(deadline, out var started);
+        if (started) deadline.Wait(completion);
+    }
+
+    /// <summary>Returns actual teardown completion, even when the caller has exhausted its wait budget.</summary>
+    internal Task BeginDispose(DisposalDeadline deadline)
+        => BeginDisposeCore(deadline, out _);
+
+    private Task BeginDisposeCore(DisposalDeadline deadline, out bool started)
+    {
+        TaskCompletionSource completion;
+        bool drained;
         lock (_lifetimeLock)
         {
-            if (_disposed)
-                return;
-
+            if (_disposeCompletion is not null)
+            {
+                started = false;
+                return _disposeCompletion.Task;
+            }
+            started = true;
+            completion = _disposeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _disposed = true;
             _idleShutdownTimer?.Dispose();
             _idleShutdownTimer = null;
-
-            operationsDrained = WaitForActiveOperationsToDrain(remainingTime);
-            if (!operationsDrained)
-            {
-                _log(
-                    $"Fanbox WebView2 disposal timed out after {DisposeDrainTimeout.TotalSeconds:0} seconds " +
-                    $"with {_activeOperations} active operation(s); forcing shutdown.");
-            }
-
-            ShutdownWebViewCore();
+            drained = WaitForActiveOperationsToDrain(deadline);
         }
-
-        if (operationsDrained)
-            _initLock.Dispose();
+        if (!drained)
+            _log("Fanbox WebView2 disposal drain deadline exhausted; requesting dispatcher teardown.");
+        _ = CompleteDisposeAsync(completion);
+        return completion.Task;
     }
 
-    private void ShutdownIdleWebView()
+    private async Task CompleteDisposeAsync(TaskCompletionSource completion)
     {
-        lock (_lifetimeLock)
+        try
         {
-            if (_disposed || _activeOperations > 0 || !_initialized)
-                return;
+            // Initialization and idle teardown own the same session gate. Do not close partially
+            // constructed COM objects from another thread, or dispose this semaphore underneath init.
+            await _initLock.WaitAsync().ConfigureAwait(false);
+            try { await ShutdownSessionAsync().ConfigureAwait(false); }
+            finally { _initLock.Release(); }
+            completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            _log($"Fanbox WebView2 teardown failed: {ex.Message}");
+            completion.TrySetException(ex);
+            _ = completion.Task.Exception;
+        }
+    }
 
-            _idleShutdownTimer?.Dispose();
-            _idleShutdownTimer = null;
-            ShutdownWebViewCore();
+    private void ShutdownIdleWebView() => _ = ShutdownIdleAsync();
+
+    private async Task ShutdownIdleAsync()
+    {
+        await _initLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_lifetimeLock)
+            {
+                if (_disposed || _activeOperations > 0 || !_initialized) return;
+                _idleShutdownTimer?.Dispose();
+                _idleShutdownTimer = null;
+            }
+            await ShutdownSessionAsync().ConfigureAwait(false);
             _log("Fanbox WebView2 closed after idle.");
         }
+        catch (Exception ex) { _log($"Fanbox WebView2 idle teardown failed: {ex.Message}"); }
+        finally { _initLock.Release(); }
     }
 
     private Task RunOnDispatcherThread(Func<Task> action)
     {
-        var tcs = new TaskCompletionSource();
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_dq?.TryEnqueue(async () =>
         {
             try
@@ -250,7 +277,7 @@ internal sealed partial class FanboxWebViewHost : IDisposable
 
     private Task<T> RunOnDispatcherThread<T>(Func<Task<T>> action)
     {
-        var tcs = new TaskCompletionSource<T>();
+        var tcs = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (_dq?.TryEnqueue(async () =>
         {
             try
@@ -269,69 +296,49 @@ internal sealed partial class FanboxWebViewHost : IDisposable
         return tcs.Task;
     }
 
-    private bool WaitForActiveOperationsToDrain(TimeSpan timeout)
+    private bool WaitForActiveOperationsToDrain(DisposalDeadline deadline)
     {
         Debug.Assert(Monitor.IsEntered(_lifetimeLock));
-
-        if (_activeOperations == 0)
-            return true;
-        if (timeout <= TimeSpan.Zero)
-            return false;
-
-        var stopwatch = Stopwatch.StartNew();
         while (_activeOperations > 0)
         {
-            var remaining = timeout - stopwatch.Elapsed;
-            if (remaining <= TimeSpan.Zero || !Monitor.Wait(_lifetimeLock, remaining))
-                return false;
+            var remaining = deadline.Remaining;
+            if (remaining == TimeSpan.Zero || !Monitor.Wait(_lifetimeLock, remaining)) return false;
         }
-
         return true;
     }
 
-    private void ShutdownWebViewCore()
+    // Called only with _initLock held. Capture one session so deferred cleanup cannot touch
+    // replacement resources; new initialization waits for this task before reusing the profile.
+    private Task ShutdownSessionAsync()
     {
-        if (_dq is not null)
+        if (_shutdownOverride is not null) return _shutdownOverride();
+        Windows.System.DispatcherQueue? queue;
+        Windows.System.DispatcherQueueController? queueController;
+        CoreWebView2Controller? controller;
+        IntPtr window;
+        lock (_lifetimeLock)
         {
-            var tcs = new TaskCompletionSource();
-            if (_dq.TryEnqueue(() =>
-            {
-                _controller?.Close();
-                _controller = null;
-                _webView = null;
-                _environment = null;
-                DestroyHostWindow();
-                tcs.SetResult();
-            }))
-            {
-                tcs.Task.Wait(TimeSpan.FromSeconds(5));
-            }
-            else
-            {
-                _controller?.Close();
-                _controller = null;
-                _webView = null;
-                _environment = null;
-                DestroyHostWindow();
-            }
-        }
-        else
-        {
-            _controller?.Close();
+            queue = _dq;
+            queueController = _dqController;
+            controller = _controller;
+            window = _hwnd;
+            _dq = null;
+            _dqController = null;
             _controller = null;
             _webView = null;
             _environment = null;
-            DestroyHostWindow();
+            _hwnd = IntPtr.Zero;
+            _initialized = false;
         }
-
-        if (_dqController is not null)
-        {
-            _dqController.ShutdownQueueAsync().AsTask().Wait(TimeSpan.FromSeconds(5));
-            _dqController = null;
-        }
-
-        _dq = null;
-        _initialized = false;
+        if (queue is null) return Task.CompletedTask;
+        return FanboxWebViewShutdown.RunAsync(
+            action => queue.TryEnqueue(() => action()),
+            () =>
+            {
+                try { controller?.Close(); }
+                finally { if (window != IntPtr.Zero) DestroyWindow(window); }
+            },
+            () => queueController?.ShutdownQueueAsync().AsTask() ?? Task.CompletedTask);
     }
 
     private const uint WS_OVERLAPPEDWINDOW = 0x00CF0000;

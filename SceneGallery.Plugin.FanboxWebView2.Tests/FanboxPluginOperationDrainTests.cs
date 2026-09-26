@@ -34,6 +34,7 @@ public sealed class FanboxPluginOperationDrainTests
                 DateTimeOffset.UtcNow));
         var drain = new FanboxPluginOperationDrain(
             TimeSpan.FromSeconds(2),
+            () => { },
             remaining =>
             {
                 Assert.True(remaining > TimeSpan.Zero);
@@ -73,6 +74,7 @@ public sealed class FanboxPluginOperationDrainTests
         var producerInvoked = false;
         var drain = new FanboxPluginOperationDrain(
             TimeSpan.FromSeconds(1),
+            () => { },
             _ => { },
             () => { },
             _ => { });
@@ -95,6 +97,7 @@ public sealed class FanboxPluginOperationDrainTests
         var timedOutProducerCount = 0;
         var drain = new FanboxPluginOperationDrain(
             TimeSpan.FromMilliseconds(50),
+            () => { },
             remaining => hostRemaining = remaining,
             () => Interlocked.Increment(ref cacheDisposeCount),
             count => timedOutProducerCount = count);
@@ -125,6 +128,7 @@ public sealed class FanboxPluginOperationDrainTests
         var cacheDisposeCount = 0;
         var drain = new FanboxPluginOperationDrain(
             TimeSpan.FromMilliseconds(50),
+            () => { },
             _ => order.Add("host"),
             () =>
             {
@@ -162,6 +166,36 @@ public sealed class FanboxPluginOperationDrainTests
         Assert.Equal(2, await second);
         Assert.Equal(1, Volatile.Read(ref cacheDisposeCount));
         Assert.Equal(["host", "cache"], order);
+    }
+
+    [Fact]
+    public async Task Dispose_CancelsActiveOperationsBeforeWaitingForProducer()
+    {
+        using var shutdownCts = new CancellationTokenSource();
+        var order = new List<string>();
+        var drain = new FanboxPluginOperationDrain(
+            TimeSpan.FromSeconds(2),
+            () =>
+            {
+                order.Add("cancel");
+                shutdownCts.Cancel();
+            },
+            _ => order.Add("host"),
+            () => order.Add("cache"),
+            _ => { });
+        var started = NewSignal();
+        var producer = drain.RunProducerAsync(async () =>
+        {
+            started.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, shutdownCts.Token);
+            return 1;
+        });
+        await started.Task;
+
+        await Task.Run(drain.Dispose).WaitAsync(TimeSpan.FromSeconds(2));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => producer);
+        Assert.Equal(["cancel", "host", "cache"], order);
     }
 
     private static TaskCompletionSource NewSignal()

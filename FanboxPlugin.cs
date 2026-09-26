@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Reflection;
 using SceneGallery.PluginSdk;
@@ -8,477 +7,137 @@ using SceneGallery.PluginSdk;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
+/// <summary>SDK adapter and composition root; provider workflows live in the application services.</summary>
 public sealed class FanboxPlugin : IFolderAuthorProvider, ICardImportProvider, IImportDestinationProvider, IPluginSettingsProvider, IDisposable
 {
-    private static readonly TimeSpan MinRequestInterval = TimeSpan.FromSeconds(2);
-    private static readonly TimeSpan MaxJitter = TimeSpan.FromSeconds(3);
-
     private IPluginHost? _host;
     private PluginSettings? _settings;
     private FanboxWebView2Client? _client;
     private FanboxMetadataCache? _cache;
-    private RateLimiter? _rateLimiter;
+    private FanboxCreatorCatalog? _catalog;
+    private FanboxArtworkService? _artwork;
     private bool _webViewUnavailableLogged;
     private bool _clientDisposalStarted;
     private readonly object _clientLock = new();
+    private readonly CancellationTokenSource _shutdownCts = new();
     private readonly FanboxPluginOperationDrain _operationDrain;
-    private readonly ConcurrentDictionary<string, Lazy<Task<ArtworkInfo?>>> _artworkInFlight = new();
-    private readonly ConcurrentDictionary<string, ArtworkInfo> _unsavedArtworkInfo = new(StringComparer.OrdinalIgnoreCase);
+    private readonly IFanboxMetadataClient? _metadataClientOverride;
 
     public FanboxPlugin()
     {
-        _operationDrain = new FanboxPluginOperationDrain(
-            FanboxWebViewHost.DisposeDrainTimeout,
-            DisposeClient,
-            DisposeCache,
-            LogDrainTimeout);
+        _operationDrain = new FanboxPluginOperationDrain(FanboxWebViewHost.DisposeDrainTimeout,
+            _shutdownCts.Cancel, DisposeClient, DisposeCache, count => _host?.Log(
+                $"Fanbox plugin disposal timed out after {FanboxWebViewHost.DisposeDrainTimeout.TotalSeconds:0} seconds with {count} active producer(s); deferring cache disposal."),
+            ex => _host?.Log($"Fanbox plugin cleanup failed: {ex.Message}"));
     }
 
+    internal FanboxPlugin(IFanboxMetadataClient metadataClient) : this() => _metadataClientOverride = metadataClient;
+
     public string Name => "Fanbox";
-
     public string Version => typeof(FanboxPlugin).Assembly.GetName().Version?.ToString(3) ?? "2.0.0";
-
     public string ProviderId => FanboxFilenameRules.ProviderId;
-
     public string DestinationFolderName => _settings?.DestinationFolderName ?? "Fanbox";
-
     public bool UsesRatingFolders => false;
-
     public IReadOnlyList<PluginSettingDefinition> Settings { get; } =
     [
-        new(
-            "destinationFolderName",
-            "Destination folder",
-            "Folder inserted below the organized import subfolder. Leave empty to skip the provider folder.",
-            PluginSettingValueType.Text,
-            "Fanbox"),
-        new(
-            "openAuthorList",
-            "Open author list",
-            "Open a text file where each line is one creator URL or ID. Used to resolve gallery-dl style filenames such as 10183170_6.png.",
-            PluginSettingValueType.Action,
-            "Open"),
-        new(
-            "clearCache",
-            "Clear WebView2 metadata cache",
-            "Remove cached Fanbox metadata so the next import re-fetches through WebView2.",
-            PluginSettingValueType.Action,
-            "Clear"),
+        new("destinationFolderName", "Destination folder",
+            "Folder inserted below the organized import subfolder. Leave empty to skip the provider folder.", PluginSettingValueType.Text, "Fanbox"),
+        new("openAuthorList", "Open author list",
+            "Open a text file where each line is one creator URL or ID. Used to resolve gallery-dl style filenames such as 10183170_6.png.", PluginSettingValueType.Action, "Open"),
+        new("clearCache", "Clear WebView2 metadata cache",
+            "Remove cached Fanbox metadata so the next import re-fetches through WebView2.", PluginSettingValueType.Action, "Clear"),
     ];
 
     public void Initialize(IPluginHost host)
     {
-        _host = host;
-        _settings = PluginSettings.Load(host.StorageDirectory, host.Log);
-        _cache = new FanboxMetadataCache(host.StorageDirectory, host.Log);
-        _rateLimiter = new RateLimiter(MinRequestInterval, MaxJitter);
-    }
-
-    public ParsedAuthor? TryParseFolderName(string folderName)
-        => FanboxFilenameRules.TryParseAuthorFolder(folderName);
-
-    public Task<AuthorInfo?> GetAuthorInfoAsync(AuthorKey key, bool forceRefresh, CancellationToken ct)
-    {
-        if (_operationDrain.IsDisposing)
-            return Task.FromException<AuthorInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)));
-
-        if (key.ProviderId != ProviderId || _cache is null)
-            return Task.FromResult<AuthorInfo?>(null);
-
-        if (!forceRefresh && _cache.FindByCreatorId(key.Id) is { } cached)
+        lock (_clientLock)
         {
-            return Task.FromResult<AuthorInfo?>(new AuthorInfo(
-                key,
-                cached.AuthorName,
-                null,
-                GetProfileUrl(key),
-                cached.FetchedAt));
-        }
-
-        var client = GetClient();
-        return client is null
-            ? Task.FromResult<AuthorInfo?>(null)
-            : FetchAuthorAsync(client, key, ct);
-    }
-
-    private async Task<AuthorInfo?> FetchAuthorAsync(FanboxWebView2Client client, AuthorKey key, CancellationToken ct)
-    {
-        try
-        {
-            var creator = await client.FetchCreatorAsync(key.Id, ct).ConfigureAwait(false);
-            return creator is null
-                ? null
-                : new AuthorInfo(key, creator.Name, null, GetProfileUrl(key), DateTimeOffset.UtcNow);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _host?.Log($"Fanbox WebView2 author fetch failed for {key.Id}: {ex.Message}");
-            return null;
+            ObjectDisposedException.ThrowIf(_operationDrain.IsDisposing, this);
+            if (_host is not null) throw new InvalidOperationException("Fanbox is already initialized.");
+            _host = host;
+            _settings = PluginSettings.Load(host.StorageDirectory, host.Log);
+            _cache = new FanboxMetadataCache(host.StorageDirectory, host.Log);
+            _catalog = new FanboxCreatorCatalog(host.StorageDirectory, () => _settings.AuthorUrls, host.Log);
+            var resolution = new FanboxCreatorResolution(_catalog, host.RequestInputAsync, host.Log);
+            _artwork = new FanboxArtworkService(_cache, GetClient, _catalog, resolution,
+                _operationDrain, _shutdownCts.Token, host.Log);
         }
     }
 
-    public string GetProfileUrl(AuthorKey key)
-        => $"https://{key.Id}.fanbox.cc/";
-
-    public ArtworkId? TryParseFilename(string fileName)
-        => FanboxFilenameRules.TryParseFile(fileName);
-
-    public ArtworkId? TryParseUrl(string url)
-        => FanboxFilenameRules.TryParseUrl(url);
-
-    public ArtworkId? TryParseArtworkFolderName(string folderName)
-        => FanboxFilenameRules.TryParseArtworkFolder(folderName);
+    public ParsedAuthor? TryParseFolderName(string folderName) => FanboxFilenameRules.TryParseAuthorFolder(folderName);
+    public string GetProfileUrl(AuthorKey key) => $"https://{key.Id}.fanbox.cc/";
+    public ArtworkId? TryParseFilename(string fileName) => FanboxFilenameRules.TryParseFile(fileName);
+    public ArtworkId? TryParseUrl(string url) => FanboxFilenameRules.TryParseUrl(url);
+    public ArtworkId? TryParseArtworkFolderName(string folderName) => FanboxFilenameRules.TryParseArtworkFolder(folderName);
 
     public string GetArtworkUrl(ArtworkId id)
     {
         var key = FanboxPostKey.Parse(id.Id);
-        if (key.CreatorId is not null)
-            return $"https://{key.CreatorId}.fanbox.cc/posts/{key.PostId}";
-
-        if (_cache?.TryGetPost(id.Id, out var cached) == true)
-            return $"https://{cached.CreatorId}.fanbox.cc/posts/{cached.PostId}";
-
-        return $"https://www.fanbox.cc/";
+        if (key.CreatorId is not null) return $"https://{key.CreatorId}.fanbox.cc/posts/{key.PostId}";
+        return _cache?.TryGetPost(id.Id, out var cached) == true
+            ? $"https://{cached.CreatorId}.fanbox.cc/posts/{cached.PostId}"
+            : "https://www.fanbox.cc/";
     }
 
-    public Task<ArtworkInfo?> FetchArtworkInfoAsync(
-        ArtworkId id,
-        CancellationToken ct,
-        bool saveToLocalCache = true)
-    {
-        if (_operationDrain.IsDisposing)
-            return Task.FromException<ArtworkInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)));
+    public Task<AuthorInfo?> GetAuthorInfoAsync(AuthorKey key, bool forceRefresh, CancellationToken ct)
+        => _operationDrain.IsDisposing
+            ? Task.FromException<AuthorInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)))
+            : _artwork?.GetAuthorAsync(key, forceRefresh, ct) ?? Task.FromResult<AuthorInfo?>(null);
 
-        if (_cache is null || id.ProviderId != ProviderId)
-            return Task.FromResult<ArtworkInfo?>(null);
+    public Task<ArtworkInfo?> FetchArtworkInfoAsync(ArtworkId id, CancellationToken ct, bool saveToLocalCache = true)
+        => _operationDrain.IsDisposing
+            ? Task.FromException<ArtworkInfo?>(new ObjectDisposedException(nameof(FanboxPlugin)))
+            : _artwork?.FetchAsync(id, ct, saveToLocalCache) ?? Task.FromResult<ArtworkInfo?>(null);
 
-        if (saveToLocalCache && _unsavedArtworkInfo.TryRemove(id.Id, out var unsaved))
-            return Task.FromResult<ArtworkInfo?>(unsaved with { IsSavedLocally = true });
-
-        if (_cache.TryGetPost(id.Id, out var cached))
-            return Task.FromResult<ArtworkInfo?>(FanboxMetadataCache.ToArtworkInfo(id, cached, isSavedLocally: true));
-
-        var inFlightKey = $"{id.Id}:{saveToLocalCache}";
-        var lazy = _artworkInFlight.GetOrAdd(inFlightKey, _ => new Lazy<Task<ArtworkInfo?>>(
-            () => _operationDrain.RunProducerAsync(
-                () => ProduceArtworkAsync(id, saveToLocalCache, CancellationToken.None))));
-        return lazy.Value.WaitAsync(ct);
-    }
-
-    private async Task<ArtworkInfo?> ProduceArtworkAsync(
-        ArtworkId id,
-        bool saveToLocalCache,
-        CancellationToken ct)
-    {
-        try
-        {
-            var client = GetClient();
-            return client is null
-                ? null
-                : await FetchArtworkAsync(client, id, saveToLocalCache, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            _artworkInFlight.TryRemove($"{id.Id}:{saveToLocalCache}", out _);
-        }
-    }
-
-    private async Task<ArtworkInfo?> FetchArtworkAsync(
-        FanboxWebView2Client client,
-        ArtworkId id,
-        bool saveToLocalCache,
-        CancellationToken ct)
-    {
-        try
-        {
-            var key = FanboxPostKey.Parse(id.Id);
-            var candidates = LoadConfiguredCreators();
-            if (key.CreatorId is null)
-                _host?.Log($"Fanbox WebView2 resolving post {key.PostId} with configured authors: {string.Join(", ", candidates)}");
-
-            var data = await client.FetchPostAsync(
-                key,
-                candidates,
-                ct,
-                retryOnFailure: key.CreatorId is not null).ConfigureAwait(false);
-
-            if (data is null)
-            {
-                _host?.Log($"Fanbox WebView2 fetch failed for post {key.PostId}, requesting user input.");
-                data = await RequestCreatorAndRetryAsync(client, key, candidates, ct).ConfigureAwait(false);
-            }
-
-            if (data is null) return null;
-
-            var entry = new FanboxMetadataCache.PostEntry(
-                data.PostId,
-                data.CreatorId,
-                data.AuthorName,
-                data.Title,
-                data.Description,
-                data.HasAdultContent,
-                data.Tags,
-                DateTimeOffset.UtcNow);
-
-            var info = FanboxMetadataCache.ToArtworkInfo(id, entry, saveToLocalCache);
-            if (saveToLocalCache)
-                _cache!.SetPost(key, entry);
-            else
-                _unsavedArtworkInfo[id.Id] = info;
-
-            return info;
-        }
-        catch (OperationCanceledException)
-        {
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _host?.Log($"Fanbox WebView2 post fetch failed for {id.Id}: {ex.Message}");
-            return null;
-        }
-    }
-
-    public string? GetSettingValue(string key) => key switch
-    {
-        "destinationFolderName" => DestinationFolderName,
-        _ => null,
-    };
+    public string? GetSettingValue(string key) => key == "destinationFolderName" ? DestinationFolderName : null;
 
     public void SetSettingValue(string key, string? value)
     {
-        if (_host is null || _settings is null)
-            return;
-
+        if (_host is null || _settings is null || _operationDrain.IsDisposing) return;
         switch (key)
         {
-            case "destinationFolderName":
-                _settings.DestinationFolderName = value?.Trim() ?? "";
-                break;
+            case "destinationFolderName": _settings.DestinationFolderName = value?.Trim() ?? ""; break;
             case "openAuthorList":
-                OpenAuthorListFile();
+                _catalog?.Open(path => Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }));
                 return;
             case "clearCache":
-                _cache?.Clear();
+                _operationDrain.RunProducerAsync(() => { _cache?.Clear(); return Task.FromResult(true); }).GetAwaiter().GetResult();
                 _host.Log("Fanbox WebView2 metadata cache cleared.");
                 return;
         }
-
         _settings.Save(_host.StorageDirectory, _host.Log);
     }
 
-    private IReadOnlyList<string> LoadConfiguredCreators()
-    {
-        var fromSettings = FanboxAuthorSettings.ParseCreatorIds(_settings?.AuthorUrls);
-        if (_host is null) return fromSettings;
-
-        var path = GetAuthorListPath();
-        if (!File.Exists(path)) return fromSettings;
-
-        try
-        {
-            var fromFile = FanboxAuthorSettings.ParseCreatorIdsFromLines(File.ReadLines(path));
-            return fromSettings.Concat(fromFile)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToList();
-        }
-        catch (Exception ex)
-        {
-            _host.Log($"Fanbox WebView2 author list unreadable: {ex.Message}");
-            return fromSettings;
-        }
-    }
-
-    private void OpenAuthorListFile()
-    {
-        if (_host is null) return;
-
-        var path = GetAuthorListPath();
-        try
-        {
-            if (!File.Exists(path))
-            {
-                File.WriteAllText(path,
-                    "# One Fanbox creator URL or ID per line.\r\n" +
-                    "# Examples:\r\n" +
-                    "# https://creatorname.fanbox.cc/\r\n" +
-                    "# https://www.fanbox.cc/@creatorname\r\n" +
-                    "# creatorname\r\n");
-            }
-
-            Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            _host.Log($"Fanbox WebView2 failed to open author list: {ex.Message}");
-        }
-    }
-
-    private async Task<FanboxPostData?> RequestCreatorAndRetryAsync(
-        FanboxWebView2Client client,
-        FanboxPostKey key,
-        IReadOnlyList<string> attemptedCreators,
-        CancellationToken ct)
-    {
-        FanboxPostKey? failedInput = null;
-        for (var attempt = 0; attempt < 3; attempt++)
-        {
-            var userInput = await RequestCreatorFromUserAsync(key, attemptedCreators, failedInput, ct).ConfigureAwait(false);
-            if (userInput is null) return null;
-
-            var data = await client.FetchPostAsync(
-                userInput.Value,
-                [],
-                ct,
-                retryOnFailure: false).ConfigureAwait(false);
-            _host?.Log($"Fanbox WebView2 retry with creator '{userInput.Value.CreatorId}' for post {userInput.Value.PostId}: {(data is not null ? "success" : "failed")}");
-            if (data is not null)
-            {
-                AppendCreatorToAuthorList(userInput.Value.CreatorId!);
-                return data;
-            }
-
-            failedInput = userInput;
-        }
-
-        return null;
-    }
-
-    private async Task<FanboxPostKey?> RequestCreatorFromUserAsync(
-        FanboxPostKey key,
-        IReadOnlyList<string> attemptedCreators,
-        FanboxPostKey? failedInput,
-        CancellationToken ct)
-    {
-        if (_host is null) return null;
-
-        var attempted = GetAttemptedCreatorSummary(key, attemptedCreators);
-        var message = failedInput is not null
-            ? $"剛剛輸入的 {failedInput.Value.CreatorId} / post {failedInput.Value.PostId} 仍然找不到 metadata。\r\n請輸入正確的 Fanbox post 網址，或輸入 creator ID 後沿用 post {key.PostId}："
-            : attempted is null
-                ? $"Post {key.PostId} 無法自動辨識作者。請輸入該作者的 Fanbox creator ID 或頁面網址："
-                : $"Post {key.PostId} 無法用目前的 Fanbox 作者資訊取得 metadata。\r\n已嘗試：{attempted}\r\n請輸入正確的 Fanbox post 網址，或輸入 creator ID 後沿用這個 post id：";
-
-        var input = await _host.RequestInputAsync(
-            "Fanbox Creator",
-            message,
-            "creatorname",
-            ct).ConfigureAwait(false);
-
-        if (string.IsNullOrWhiteSpace(input)) return null;
-
-        var parsedUrl = FanboxFilenameRules.TryParseUrl(input.Trim());
-        if (parsedUrl is not null)
-            return FanboxPostKey.Parse(parsedUrl.Id);
-
-        var parsed = FanboxAuthorSettings.ParseCreatorIds(input);
-        if (parsed.Count > 0) return new FanboxPostKey(parsed[0], key.PostId);
-
-        _host.Log($"Fanbox WebView2 user input '{input}' is not a valid creator id.");
-        return null;
-    }
-
-    private static string? GetAttemptedCreatorSummary(FanboxPostKey key, IReadOnlyList<string> attemptedCreators)
-    {
-        var creators = new List<string>();
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        if (!string.IsNullOrWhiteSpace(key.CreatorId) && seen.Add(key.CreatorId))
-            creators.Add(key.CreatorId);
-
-        foreach (var creator in attemptedCreators)
-            if (seen.Add(creator))
-                creators.Add(creator);
-
-        return creators.Count == 0 ? null : string.Join(", ", creators);
-    }
-
-    private void AppendCreatorToAuthorList(string creatorId)
-    {
-        if (_host is null) return;
-
-        if (LoadConfiguredCreators().Contains(creatorId, StringComparer.OrdinalIgnoreCase))
-        {
-            _host.Log($"Fanbox WebView2 creator '{creatorId}' is already in the author list.");
-            return;
-        }
-
-        var url = $"https://{creatorId}.fanbox.cc/";
-        var path = GetAuthorListPath();
-        try
-        {
-            if (!File.Exists(path))
-            {
-                File.WriteAllText(path,
-                    "# One Fanbox creator URL or ID per line.\r\n" +
-                    "# Examples:\r\n" +
-                    "# https://creatorname.fanbox.cc/\r\n" +
-                    "# https://www.fanbox.cc/@creatorname\r\n" +
-                    "# creatorname\r\n");
-            }
-
-            File.AppendAllText(path, url + "\r\n");
-            _host.Log($"Fanbox WebView2 added creator '{url}' to author list.");
-        }
-        catch (Exception ex)
-        {
-            _host.Log($"Fanbox WebView2 failed to save creator to author list: {ex.Message}");
-        }
-    }
-
-    private string GetAuthorListPath()
-        => Path.Combine(_host!.StorageDirectory, "fanbox-authors.txt");
-
-    private FanboxWebView2Client? GetClient()
+    private IFanboxMetadataClient? GetClient()
     {
         lock (_clientLock)
         {
-            if (_clientDisposalStarted)
-                throw new ObjectDisposedException(nameof(FanboxPlugin));
-
-            if (_client is not null)
-                return _client;
-
-            if (_host is null || _rateLimiter is null)
-                return null;
-
+            if (_clientDisposalStarted) throw new ObjectDisposedException(nameof(FanboxPlugin));
+            if (_metadataClientOverride is not null) return _metadataClientOverride;
+            if (_client is not null) return _client;
+            if (_host is null) return null;
             if (!FanboxWebView2Client.IsAvailable())
             {
-                if (!_webViewUnavailableLogged)
-                {
-                    _host.Log("Fanbox WebView2 runtime is not available.");
-                    _webViewUnavailableLogged = true;
-                }
-
+                if (!_webViewUnavailableLogged) { _host.Log("Fanbox WebView2 runtime is not available."); _webViewUnavailableLogged = true; }
                 return null;
             }
-
-            _client = new FanboxWebView2Client(_host.StorageDirectory, _rateLimiter, _host.Log);
-            return _client;
+            return _client = new FanboxWebView2Client(_host.StorageDirectory,
+                new RateLimiter(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3)), _host.Log);
         }
     }
 
-    public void Dispose()
-        => _operationDrain.Dispose();
+    public void Dispose() => _operationDrain.Dispose();
 
-    private void DisposeClient(TimeSpan remainingTime)
+    private Task DisposeClient(DisposalDeadline deadline)
     {
-        lock (_clientLock)
-        {
-            _clientDisposalStarted = true;
-            _client?.Dispose(remainingTime);
-        }
+        FanboxWebView2Client? client;
+        lock (_clientLock) { _clientDisposalStarted = true; client = _client; }
+        return client?.BeginDispose(deadline) ?? Task.CompletedTask;
     }
 
     private void DisposeCache()
-        => _cache?.Dispose();
-
-    private void LogDrainTimeout(int activeProducerCount)
-        => _host?.Log(
-            $"Fanbox plugin disposal timed out after {FanboxWebViewHost.DisposeDrainTimeout.TotalSeconds:0} seconds " +
-            $"with {activeProducerCount} active producer(s); deferring cache disposal.");
+    {
+        try { _cache?.Dispose(); }
+        finally { _shutdownCts.Dispose(); }
+    }
 }

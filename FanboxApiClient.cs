@@ -1,31 +1,34 @@
-using System.Text.Json;
-using Microsoft.Web.WebView2.Core;
-
 namespace SceneGallery.Plugin.FanboxWebView2;
 
 internal sealed class FanboxApiClient
 {
     private static readonly TimeSpan[] RetryDelays = [TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(20)];
 
-    private readonly FanboxWebViewHost _host;
-    private readonly FanboxNavigator _navigator;
+    private readonly IFanboxNavigator _navigator;
+    private readonly Action _beginOperation;
+    private readonly Action _endOperation;
+    private readonly Func<string, CancellationToken, Task<FanboxNavigationResult>> _probe;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
     private readonly RateLimiter _rateLimiter;
     private readonly Action<string> _log;
 
-    internal FanboxApiClient(
-        FanboxWebViewHost host,
-        RateLimiter rateLimiter,
-        Action<string> log)
+    internal FanboxApiClient(IFanboxNavigator navigator, RateLimiter rateLimiter, Action<string> log,
+        Action beginOperation, Action endOperation,
+        Func<string, CancellationToken, Task<FanboxNavigationResult>> probe,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
-        _host = host;
-        _navigator = new FanboxNavigator(host, log);
+        _navigator = navigator;
         _rateLimiter = rateLimiter;
         _log = log;
+        _beginOperation = beginOperation;
+        _endOperation = endOperation;
+        _probe = probe;
+        _delay = delay ?? Task.Delay;
     }
 
     internal async Task<FanboxCreatorData?> FetchCreatorAsync(string creatorId, CancellationToken ct)
     {
-        _host.BeginOperation();
+        _beginOperation();
         try
         {
             for (var attempt = 0; ; attempt++)
@@ -45,7 +48,7 @@ internal sealed class FanboxApiClient
                     if (attempt < RetryDelays.Length)
                     {
                         _log($"Fanbox WebView2 creator fetch returned no data for {creatorId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                        await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                        await _delay(RetryDelays[attempt], ct).ConfigureAwait(false);
                         continue;
                     }
 
@@ -58,7 +61,7 @@ internal sealed class FanboxApiClient
                 catch (Exception ex) when (attempt < RetryDelays.Length)
                 {
                     _log($"Fanbox WebView2 creator fetch failed for {creatorId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                    await _delay(RetryDelays[attempt], ct).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -68,7 +71,7 @@ internal sealed class FanboxApiClient
         }
         finally
         {
-            _host.EndOperation();
+            _endOperation();
         }
     }
 
@@ -78,7 +81,7 @@ internal sealed class FanboxApiClient
         CancellationToken ct,
         bool retryOnFailure = true)
     {
-        _host.BeginOperation();
+        _beginOperation();
         try
         {
             var creators = BuildCreatorCandidates(key, creatorCandidates);
@@ -104,7 +107,7 @@ internal sealed class FanboxApiClient
                     if (retryOnFailure && attempt < RetryDelays.Length)
                     {
                         _log($"Fanbox WebView2 post fetch returned no data for {key.PostId}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                        await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                        await _delay(RetryDelays[attempt], ct).ConfigureAwait(false);
                         continue;
                     }
 
@@ -117,7 +120,7 @@ internal sealed class FanboxApiClient
                 catch (Exception ex) when (attempt < RetryDelays.Length)
                 {
                     _log($"Fanbox WebView2 post fetch failed for {key.PostId}: {ex.Message}, retrying in {RetryDelays[attempt].TotalSeconds}s");
-                    await Task.Delay(RetryDelays[attempt], ct).ConfigureAwait(false);
+                    await _delay(RetryDelays[attempt], ct).ConfigureAwait(false);
                 }
                 catch (Exception)
                 {
@@ -127,7 +130,7 @@ internal sealed class FanboxApiClient
         }
         finally
         {
-            _host.EndOperation();
+            _endOperation();
         }
     }
 
@@ -207,8 +210,7 @@ internal sealed class FanboxApiClient
             var completed = await _navigator.ShowBrowserForChallengeAsync(
                 originUrl,
                 ct,
-                probeToken => _host.RunOnWebViewThread(async webView =>
-                    IsJsonSuccess(await FetchApiAsync(webView, apiUrl, probeToken)))).ConfigureAwait(false);
+                async probeToken => IsJsonSuccess(await _probe(apiUrl, probeToken).ConfigureAwait(false))).ConfigureAwait(false);
             if (!completed)
                 return null;
 
@@ -242,74 +244,4 @@ internal sealed class FanboxApiClient
     private static string BodyOrEmpty(FanboxNavigationResult result)
         => result.Body ?? string.Empty;
 
-    private async Task<FanboxNavigationResult> FetchApiAsync(
-        CoreWebView2 webView,
-        string apiUrl,
-        CancellationToken ct)
-    {
-        var apiUrlLiteral = JsonSerializer.Serialize(apiUrl);
-        var script = $$"""
-            (async () => {
-              try {
-                const response = await fetch({{apiUrlLiteral}}, {
-                  credentials: "include",
-                  headers: { "accept": "application/json, text/plain, */*" }
-                });
-                const body = await response.text();
-                return JSON.stringify({
-                  ok: response.ok,
-                  status: response.status,
-                  contentType: response.headers.get("content-type"),
-                  body
-                });
-              } catch (error) {
-                const details = {
-                  name: String(error && error.name ? error.name : ""),
-                  message: String(error && error.message ? error.message : ""),
-                  stack: String(error && error.stack ? error.stack : ""),
-                  href: String(location && location.href ? location.href : ""),
-                  origin: String(location && location.origin ? location.origin : ""),
-                  readyState: String(document && document.readyState ? document.readyState : "")
-                };
-                return JSON.stringify({
-                  ok: false,
-                  status: 0,
-                  contentType: null,
-                  body: JSON.stringify(details)
-                });
-              }
-            })();
-            """;
-
-        var scriptTask = webView.ExecuteScriptAsync(script).AsTask();
-        string scriptResult;
-        try
-        {
-            scriptResult = await scriptTask.WaitAsync(ct);
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            ObserveAbandonedScript(scriptTask, apiUrl);
-            throw;
-        }
-
-        var resultJson = FanboxWebViewHost.UnwrapScriptResult(scriptResult);
-        return JsonSerializer.Deserialize<FanboxNavigationResult>(resultJson, new JsonSerializerOptions
-        {
-            PropertyNameCaseInsensitive = true,
-        }) ?? new FanboxNavigationResult(false, 0, null, "No result");
-    }
-
-    private void ObserveAbandonedScript(Task scriptTask, string apiUrl)
-    {
-        _ = scriptTask.ContinueWith(
-            completed =>
-            {
-                var error = completed.Exception!.GetBaseException();
-                _log($"Fanbox WebView2 API script failed after its caller stopped waiting for {apiUrl}: {error.Message}");
-            },
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
-    }
 }

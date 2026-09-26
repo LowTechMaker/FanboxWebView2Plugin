@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
+using SceneGallery.PluginCommon;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
@@ -9,47 +10,78 @@ internal sealed record FanboxNavigationResult(
     string? ContentType,
     string? Body);
 
-internal sealed class FanboxNavigator
+internal sealed class FanboxNavigator : IFanboxNavigator
 {
     private sealed record ApiDocument(string? Href, string? ContentType, string? Text);
 
     private static readonly TimeSpan NavigationTimeout = TimeSpan.FromSeconds(40);
     private static readonly TimeSpan ChallengeTimeout = TimeSpan.FromMinutes(5);
 
-    private readonly FanboxWebViewHost _host;
+    /// <summary>
+    /// Shortest gap between two outbound fetches. Every fetch here is a full
+    /// browser page load against someone else's service, so it is paced rather
+    /// than issued as fast as the library can be walked.
+    /// </summary>
+    internal static readonly TimeSpan MinRequestInterval = TimeSpan.FromSeconds(1);
+
+    /// <summary>Spread on top of the interval, so the pattern is not perfectly regular.</summary>
+    internal static readonly TimeSpan MaxJitter = TimeSpan.FromSeconds(1);
+
+    private readonly IFanboxWebViewHost _host;
     private readonly Action<string> _log;
 
-    internal FanboxNavigator(FanboxWebViewHost host, Action<string> log)
+    /// <summary>
+    /// Shared by every outbound call on this navigator. The interactive
+    /// challenge window is deliberately outside it: that one is driven by the
+    /// user, and making a login wait would be nonsense.
+    /// </summary>
+    private readonly RateLimiter _rateLimiter = new(MinRequestInterval, MaxJitter);
+    private readonly Func<CancellationToken, Task<IDisposable>> _acquire;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delay;
+
+    internal FanboxNavigator(IFanboxWebViewHost host, Action<string> log,
+        Func<CancellationToken, Task<IDisposable>>? acquire = null,
+        Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
         _host = host;
         _log = log;
+        _acquire = acquire ?? _rateLimiter.AcquireAsync;
+        _delay = delay ?? Task.Delay;
     }
 
-    internal async Task<bool> NavigateAsync(string url, CancellationToken ct)
+    public async Task<bool> NavigateAsync(string url, CancellationToken ct)
     {
         await _host.EnsureInitializedAsync().ConfigureAwait(false);
-        return await _host.RunOnWebViewThread(
-            webView => NavigateAndWaitAsync(webView, url, ct)).ConfigureAwait(false);
+        using (await _acquire(ct).ConfigureAwait(false))
+        {
+            return await _host.RunOnWebViewThread(
+                webView => NavigateAndWaitAsync(webView, url, ct)).ConfigureAwait(false);
+        }
     }
 
-    internal async Task<string?> FetchPostPageSnapshotJsonAsync(string postUrl, CancellationToken ct)
+    public async Task<string?> FetchPostPageSnapshotJsonAsync(string postUrl, CancellationToken ct)
     {
         if (!await NavigateAsync(postUrl, ct).ConfigureAwait(false))
             return null;
 
         var dismissed = await _host.RunOnWebViewThread(DismissAgeGateIfPresentAsync).ConfigureAwait(false);
         if (dismissed)
-            await Task.Delay(1500, ct).ConfigureAwait(false);
+            await _delay(TimeSpan.FromMilliseconds(1500), ct).ConfigureAwait(false);
 
         return await _host.RunOnWebViewThread(ReadPostPageSnapshotJsonAsync).ConfigureAwait(false);
     }
 
-    internal Task<FanboxNavigationResult> FetchApiViaNavigationAsync(
+    public async Task<FanboxNavigationResult> FetchApiViaNavigationAsync(
         string apiUrl,
         string originUrl,
         CancellationToken ct)
-        => _host.RunOnWebViewThread(
-            webView => FetchApiViaNavigationAsync(webView, apiUrl, originUrl, ct));
+    {
+        using (await _acquire(ct).ConfigureAwait(false))
+        {
+            return await _host.RunOnWebViewThread(
+                webView => FetchApiViaNavigationAsync(webView, apiUrl, originUrl, ct)).ConfigureAwait(false);
+        }
+    }
 
     /// <summary>
     /// Shows the interactive browser until the API probe succeeds, the caller cancels,
@@ -62,7 +94,7 @@ internal sealed class FanboxNavigator
     /// the challenge timeout. The callback returns <see langword="true"/> only when the
     /// target API is usable and must propagate cancellation from the supplied token.
     /// </param>
-    internal async Task<bool> ShowBrowserForChallengeAsync(
+    public async Task<bool> ShowBrowserForChallengeAsync(
         string pageUrl,
         CancellationToken ct,
         Func<CancellationToken, Task<bool>> probeAsync)
@@ -76,7 +108,7 @@ internal sealed class FanboxNavigator
         {
             while (!linked.Token.IsCancellationRequested)
             {
-                await Task.Delay(2000, linked.Token).ConfigureAwait(false);
+                await _delay(TimeSpan.FromSeconds(2), linked.Token).ConfigureAwait(false);
                 if (await probeAsync(linked.Token).ConfigureAwait(false))
                     return true;
             }

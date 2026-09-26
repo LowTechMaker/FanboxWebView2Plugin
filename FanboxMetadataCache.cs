@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
-using SceneGallery.PluginSdk;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
@@ -64,18 +63,6 @@ internal sealed class FanboxMetadataCache : IDisposable
     internal bool IsDirty => _persistence.IsDirty;
 
     internal TimeSpan RetryDelay => _persistence.RetryDelay;
-
-    public static ArtworkInfo ToArtworkInfo(ArtworkId id, PostEntry entry, bool isSavedLocally)
-        => new(
-            id,
-            entry.AuthorName,
-            entry.CreatorId,
-            entry.Title,
-            entry.Description,
-            entry.HasAdultContent ? ContentRating.R18 : ContentRating.AllAges,
-            entry.Tags.Select(t => new ArtworkTag(t, null)).ToList(),
-            entry.FetchedAt,
-            isSavedLocally);
 
     private void Load()
     {

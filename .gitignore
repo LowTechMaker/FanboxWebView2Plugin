@@ -3,3 +3,5 @@ obj/
 .codex-build/
 .vs/
 *.user
+artifacts/
+/validation/

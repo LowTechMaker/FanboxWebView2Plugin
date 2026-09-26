@@ -1,6 +1,6 @@
 namespace SceneGallery.Plugin.FanboxWebView2;
 
-internal sealed partial class FanboxWebView2Client : IDisposable
+internal sealed partial class FanboxWebView2Client : IFanboxMetadataClient, IDisposable
 {
     private readonly FanboxWebViewHost _host;
     private readonly FanboxApiClient _apiClient;
@@ -8,7 +8,8 @@ internal sealed partial class FanboxWebView2Client : IDisposable
     public FanboxWebView2Client(string storageDirectory, RateLimiter rateLimiter, Action<string> log)
     {
         _host = new FanboxWebViewHost(storageDirectory, log);
-        _apiClient = new FanboxApiClient(_host, rateLimiter, log);
+        _apiClient = new FanboxApiClient(new FanboxNavigator(_host, log), rateLimiter, log,
+            _host.BeginOperation, _host.EndOperation, new FanboxApiProbe(_host, log).FetchAsync);
     }
 
     public static bool IsAvailable() => FanboxWebViewHost.IsAvailable();
@@ -28,4 +29,6 @@ internal sealed partial class FanboxWebView2Client : IDisposable
 
     internal void Dispose(TimeSpan remainingTime)
         => _host.Dispose(remainingTime);
+
+    internal Task BeginDispose(DisposalDeadline deadline) => _host.BeginDispose(deadline);
 }
