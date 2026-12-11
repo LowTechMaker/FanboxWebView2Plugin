@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   release:
-    uses: LowTechMaker/KoikatsuSceneGallery/.github/workflows/plugin-release.yml@8db73c44e8a457c6b229b82d340120ee81ff3dc9 # Pack-Plugin.ps1
+    uses: LowTechMaker/KoikatsuSceneGallery/.github/workflows/plugin-release.yml@7752f0ddf18e4d7be38bcd615699b45bfa608195 # Pack-Plugin.ps1 + draft release
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
       prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
