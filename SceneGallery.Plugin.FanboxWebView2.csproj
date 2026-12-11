@@ -8,32 +8,66 @@
     <EnableDynamicLoading>true</EnableDynamicLoading>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Version Condition="'$(Version)' == ''">0.0.0-dev</Version>
-    <SceneGalleryAppDir Condition="'$(SceneGalleryAppDir)' == ''">$(MSBuildThisFileDirectory)..\KoikatsuSceneGallery</SceneGalleryAppDir>
+    <SceneGalleryAppDir Condition="'$(SceneGalleryAppDir)' == ''">$(MSBuildThisFileDirectory)..\KoikatsuSceneGallery\src\KoikatsuSceneGallery</SceneGalleryAppDir>
     <DefaultItemExcludes>$(DefaultItemExcludes);SceneGallery.Plugin.FanboxWebView2.Tests\**</DefaultItemExcludes>
+
+    <!-- The SDK's build targets turn these into plugin.json next to the DLL (ADR-005). The id keys the plugin's data folder and must never change. -->
+    <SceneGalleryPluginId>fanbox</SceneGalleryPluginId>
+    <SceneGalleryPluginName>Fanbox</SceneGalleryPluginName>
+    <SceneGalleryPluginEntryType>SceneGallery.Plugin.FanboxWebView2.FanboxPlugin</SceneGalleryPluginEntryType>
+    <SceneGalleryPluginDescription>Imports pixivFANBOX metadata through a WebView2 browser context</SceneGalleryPluginDescription>
+    <SceneGalleryPluginUpdateUrl>https://github.com/lowtechmaker/FanboxWebView2Plugin</SceneGalleryPluginUpdateUrl>
+    <!-- Uses the shared Core: RateLimiter, PluginOperationDrain, disk persistence, WebView2 page. -->
+    <SceneGalleryPluginRequiresCore>1.0</SceneGalleryPluginRequiresCore>
+
+    <!--
+      The host and Core use WebView2's C#/WinRT projection; without these the
+      compile reference would be the unrelated COM-interop Core.dll. Same
+      settings as SceneGallery.PluginCore. Runtime assets come from the host.
+    -->
+    <WebView2EnableCsWinRTProjection>true</WebView2EnableCsWinRTProjection>
+    <WebView2EnableCsWinRTProjectionExcludeCoreRef>true</WebView2EnableCsWinRTProjectionExcludeCoreRef>
+    <WebView2NeverCopyLoaderDllToOutputDirectory>true</WebView2NeverCopyLoaderDllToOutputDirectory>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="SceneGallery.PluginCommon" Version="0.2.0" PrivateAssets="all" />
-    <PackageReference Include="SceneGallery.PluginSdk" Version="1.3.0" ExcludeAssets="runtime" PrivateAssets="all" />
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.1.3" ExcludeAssets="runtime" PrivateAssets="none" Private="false" />
+    <PackageReference Include="SceneGallery.PluginSdk" Version="2.1.0" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="SceneGallery.PluginCore" Version="1.0.0" ExcludeAssets="runtime" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" ExcludeAssets="runtime;native" PrivateAssets="all" />
   </ItemGroup>
 
   <ItemGroup>
+    <!--
+      Fanbox's login is a pixiv login, so by default the slot shares the host's pixiv profile; the
+      user may choose a separate one. The SDK 1.x profile folder inside the plugin's data directory
+      is moved into the host profile the first time the slot is acquired.
+    -->
+    <SceneGalleryBrowserProfile Include="account" DefaultProfile="pixiv-account" AllowSeparate="true" LegacyFolder="fanbox-webview2-profile" />
+    <!-- SDK 1.x kept its data in a folder named after the plugin (same name as the id apart from case). -->
+    <SceneGalleryLegacyStorageName Include="Fanbox" />
     <InternalsVisibleTo Include="SceneGallery.Plugin.FanboxWebView2.Tests" />
-    <Using Include="SceneGallery.PluginCommon" />
+    <Using Include="SceneGallery.PluginCore" />
   </ItemGroup>
 
   <PropertyGroup>
     <AppRid Condition="'$(AppRid)' == ''">win-x64</AppRid>
     <DeployPluginToApp Condition="'$(DeployPluginToApp)' == ''">true</DeployPluginToApp>
-    <AppPluginsDir>$(SceneGalleryAppDir)\bin\$(Configuration)\net10.0-windows10.0.26100.0\$(AppRid)\Plugins\Fanbox</AppPluginsDir>
     <AppPluginsRoot>$(SceneGalleryAppDir)\bin\$(Configuration)\net10.0-windows10.0.26100.0\$(AppRid)\Plugins</AppPluginsRoot>
+    <AppPluginsDir>$(AppPluginsRoot)\fanbox</AppPluginsDir>
   </PropertyGroup>
 
   <Target Name="CopyToAppPlugins" AfterTargets="Build" Condition="'$(DeployPluginToApp)' == 'true' and Exists('$(SceneGalleryAppDir)')">
     <Message Text="Plugin (folder) -> $(AppPluginsDir)" Importance="high" />
+    <!-- SDK 1.x deployed a folder named Fanbox and a loose DLL at the Plugins root; the app lists each as a broken plugin. -->
     <ItemGroup>
-      <_PluginFiles Include="$(OutDir)**\*" Exclude="$(OutDir)**\SceneGallery.PluginSdk.*" />
+      <_RootSingleFilePlugin Include="$(AppPluginsRoot)\$(AssemblyName).dll" />
+      <_RootSingleFilePlugin Include="$(AppPluginsRoot)\$(AssemblyName).pdb" />
+    </ItemGroup>
+    <Delete Files="@(_RootSingleFilePlugin)" TreatErrorsAsWarnings="true" />
+    <RemoveDir Directories="$(AppPluginsDir)" Condition="Exists('$(AppPluginsDir)')" />
+    <ItemGroup>
+      <!-- RID subfolders are stale copies from earlier RID-specific builds; never ship them inside the plugin folder. -->
+      <_PluginFiles Include="$(OutDir)**\*" Exclude="$(OutDir)**\SceneGallery.PluginSdk.*;$(OutDir)**\SceneGallery.PluginCore.*;$(OutDir)win-*\**" />
     </ItemGroup>
     <Copy
       SourceFiles="@(_PluginFiles)"
@@ -41,11 +75,4 @@
       SkipUnchangedFiles="true" />
   </Target>
 
-  <Target Name="CopySingleFilePlugin" AfterTargets="Build" Condition="'$(DeployPluginToApp)' == 'true' and Exists('$(SceneGalleryAppDir)')">
-    <Message Text="Plugin (single) -> $(AppPluginsRoot)\$(AssemblyName).dll" Importance="high" />
-    <Copy
-      SourceFiles="$(OutDir)$(AssemblyName).dll"
-      DestinationFolder="$(AppPluginsRoot)"
-      SkipUnchangedFiles="true" />
-  </Target>
 </Project>

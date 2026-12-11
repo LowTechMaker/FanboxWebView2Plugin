@@ -1,10 +1,11 @@
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
+using SceneGallery.PluginCore.WebView;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
 // Browser script implementation: retain AsTask/WaitAsync/abandoned observer as one lifecycle block.
-internal sealed class FanboxApiProbe(FanboxWebViewHost host, Action<string> log)
+internal sealed class FanboxApiProbe(IWebViewPage host, Action<string> log)
 {
     private readonly Action<string> _log = log;
     internal Task<FanboxNavigationResult> FetchAsync(string apiUrl, CancellationToken ct)
@@ -61,7 +62,7 @@ internal sealed class FanboxApiProbe(FanboxWebViewHost host, Action<string> log)
             throw;
         }
 
-        var resultJson = FanboxWebViewHost.UnwrapScriptResult(scriptResult);
+        var resultJson = WebViewPage.UnwrapScriptResult(scriptResult);
         return JsonSerializer.Deserialize<FanboxNavigationResult>(resultJson, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,

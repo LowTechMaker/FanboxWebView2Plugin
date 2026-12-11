@@ -1,4 +1,5 @@
 using Microsoft.Web.WebView2.Core;
+using SceneGallery.PluginCore.WebView;
 
 namespace SceneGallery.Plugin.FanboxWebView2.Tests;
 
@@ -58,7 +59,7 @@ public sealed class FanboxNavigatorTests
         public void Dispose() => Disposed = true;
     }
 
-    private sealed class FakeHost : IFanboxWebViewHost
+    private sealed class FakeHost : IWebViewPage
     {
         internal int BrowserCalls, Shows, Hides;
         public Task EnsureInitializedAsync() => Task.CompletedTask;

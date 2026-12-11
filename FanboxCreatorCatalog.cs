@@ -26,14 +26,19 @@ internal sealed class FanboxCreatorCatalog(string directory, Func<string?> legac
         }
     }
 
-    internal void Open(Action<string> openFile)
+    /// <summary>Creates the list file when missing and returns its path, or null when that failed.</summary>
+    internal string? PrepareListFile()
     {
         try
         {
             lock (_gate) EnsureFile();
-            openFile(ListPath);
+            return ListPath;
         }
-        catch (Exception ex) { log($"Fanbox WebView2 failed to open author list: {ex.Message}"); }
+        catch (Exception ex)
+        {
+            log($"Fanbox WebView2 failed to open author list: {ex.Message}");
+            return null;
+        }
     }
 
     internal void Append(string creatorId)

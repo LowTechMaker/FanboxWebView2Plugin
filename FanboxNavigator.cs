@@ -1,6 +1,6 @@
 using System.Text.Json;
 using Microsoft.Web.WebView2.Core;
-using SceneGallery.PluginCommon;
+using SceneGallery.PluginCore.WebView;
 
 namespace SceneGallery.Plugin.FanboxWebView2;
 
@@ -27,7 +27,7 @@ internal sealed class FanboxNavigator : IFanboxNavigator
     /// <summary>Spread on top of the interval, so the pattern is not perfectly regular.</summary>
     internal static readonly TimeSpan MaxJitter = TimeSpan.FromSeconds(1);
 
-    private readonly IFanboxWebViewHost _host;
+    private readonly IWebViewPage _host;
     private readonly Action<string> _log;
 
     /// <summary>
@@ -39,7 +39,7 @@ internal sealed class FanboxNavigator : IFanboxNavigator
     private readonly Func<CancellationToken, Task<IDisposable>> _acquire;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
 
-    internal FanboxNavigator(IFanboxWebViewHost host, Action<string> log,
+    internal FanboxNavigator(IWebViewPage host, Action<string> log,
         Func<CancellationToken, Task<IDisposable>>? acquire = null,
         Func<TimeSpan, CancellationToken, Task>? delay = null)
     {
@@ -193,7 +193,7 @@ internal sealed class FanboxNavigator : IFanboxNavigator
             }))();
             """;
         var scriptResult = await webView.ExecuteScriptAsync(script);
-        return FanboxWebViewHost.UnwrapScriptResult(scriptResult);
+        return WebViewPage.UnwrapScriptResult(scriptResult);
     }
 
     private async Task<FanboxNavigationResult> FetchApiViaNavigationAsync(
@@ -257,7 +257,7 @@ internal sealed class FanboxNavigator : IFanboxNavigator
             }))();
             """;
         var scriptResult = await webView.ExecuteScriptAsync(script);
-        var resultJson = FanboxWebViewHost.UnwrapScriptResult(scriptResult);
+        var resultJson = WebViewPage.UnwrapScriptResult(scriptResult);
         return JsonSerializer.Deserialize<ApiDocument>(resultJson, new JsonSerializerOptions
         {
             PropertyNameCaseInsensitive = true,

@@ -1,5 +1,3 @@
-using SceneGallery.PluginCommon;
-
 namespace SceneGallery.Plugin.FanboxWebView2.Tests;
 
 /// <summary>

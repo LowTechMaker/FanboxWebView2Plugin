@@ -1,5 +1,12 @@
+using SceneGallery.PluginCore.WebView;
+
 namespace SceneGallery.Plugin.FanboxWebView2.Tests;
 
+/// <summary>
+/// Teardown ordering of the Core browser page as Fanbox depends on it. The page's own lifecycle
+/// (initialization lock, idle close, deadline) is Core code; these tests pin the parts Fanbox's
+/// shutdown relies on and that are reachable from outside Core.
+/// </summary>
 public sealed class FanboxHostShutdownTests
 {
     [Fact]
@@ -8,7 +15,7 @@ public sealed class FanboxHostShutdownTests
         Action? dispatched = null;
         var queueStopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var order = new List<string>();
-        var cleanup = FanboxWebViewShutdown.RunAsync(action => { dispatched = action; return true; },
+        var cleanup = WebViewShutdown.RunAsync(action => { dispatched = action; return true; },
             () => order.Add("close"), () => { order.Add("queue"); return queueStopped.Task; });
         Assert.Empty(order);
         Assert.False(new DisposalDeadline(TimeSpan.Zero).Wait(cleanup));
@@ -24,76 +31,42 @@ public sealed class FanboxHostShutdownTests
     public async Task Shutdown_RejectedDispatcher_DoesNotCloseOnCallerThread()
     {
         var closeCalls = 0;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => FanboxWebViewShutdown.RunAsync(
+        await Assert.ThrowsAsync<InvalidOperationException>(() => WebViewShutdown.RunAsync(
             _ => false, () => closeCalls++, () => Task.CompletedTask));
         Assert.Equal(0, closeCalls);
-    }
-
-    [Fact]
-    public async Task HostCleanup_DeferredCompletion_KeepsPersistenceAlive_AndIsIdempotent()
-    {
-        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var closeCalls = 0;
-        var persistenceCalls = 0;
-        var host = new FanboxWebViewHost(Path.GetTempPath(), _ => { }, () => { closeCalls++; return close.Task; });
-        var drain = new FanboxPluginOperationDrain(TimeSpan.Zero, () => { }, host.BeginDispose,
-            () => persistenceCalls++, _ => { });
-        drain.Dispose();
-        drain.Dispose();
-        Assert.False(drain.Completion.IsCompleted);
-        Assert.Equal(0, persistenceCalls);
-        Assert.Throws<ObjectDisposedException>(host.BeginOperation);
-        close.SetResult();
-        await drain.Completion.WaitAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(1, closeCalls);
-        Assert.Equal(1, persistenceCalls);
     }
 
     [Fact]
     public async Task Shutdown_CloseFailure_IsObservedAndQueueStillStops()
     {
         var queueCalls = 0;
-        await Assert.ThrowsAsync<IOException>(() => FanboxWebViewShutdown.RunAsync(
+        await Assert.ThrowsAsync<IOException>(() => WebViewShutdown.RunAsync(
             action => { action(); return true; }, () => throw new IOException("close"),
             () => { queueCalls++; return Task.CompletedTask; }));
         Assert.Equal(1, queueCalls);
     }
 
     [Fact]
-    public async Task Dispose_ExhaustedDeadline_DoesNotStartAnotherShutdownWait()
+    public async Task PluginDrain_DisposesClientThenReleasesLeaseThenPersistence()
     {
-        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var host = new FanboxWebViewHost(Path.GetTempPath(), _ => { }, () => close.Task);
-        var disposing = Task.Run(() => host.Dispose(TimeSpan.Zero));
-        try
-        {
-            await disposing.WaitAsync(TimeSpan.FromSeconds(1));
-            Assert.False(close.Task.IsCompleted);
-        }
-        finally
-        {
-            close.TrySetResult();
-            await disposing;
-        }
-    }
+        // The browser process must be gone before the host may move or delete the profile, and
+        // persistence is released only after both: one ordered chain, as FanboxPlugin wires it.
+        using var directory = new FakePluginContext();
+        var lease = new FakePluginContext.FakeLease(Path.Combine(directory.StorageDirectory, "profile"));
+        var client = new FanboxWebView2Client(
+            new WebViewPage(lease.UserDataFolder, "Fanbox", "Fanbox", _ => { }), lease,
+            new RateLimiter(TimeSpan.Zero), _ => { });
+        var persistenceCalls = 0;
+        var leaseDisposedAtPersistence = -1;
+        var drain = new PluginOperationDrain(nameof(FanboxPlugin), TimeSpan.Zero, () => { }, client.BeginDispose,
+            () => { persistenceCalls++; leaseDisposedAtPersistence = lease.DisposeCount; }, _ => { });
 
-    [Fact]
-    public async Task Dispose_RepeatedCall_DoesNotWaitWithFreshBudget()
-    {
-        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var host = new FanboxWebViewHost(Path.GetTempPath(), _ => { }, () => close.Task);
-        host.Dispose(TimeSpan.Zero);
+        drain.Dispose();
+        drain.Dispose();
 
-        var repeated = Task.Run(() => host.Dispose(TimeSpan.FromSeconds(10)));
-        try
-        {
-            await repeated.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.False(close.Task.IsCompleted);
-        }
-        finally
-        {
-            close.TrySetResult();
-            await repeated;
-        }
+        await drain.Completion.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(1, persistenceCalls);
+        Assert.Equal(1, leaseDisposedAtPersistence);
+        Assert.Equal(1, lease.DisposeCount);
     }
 }

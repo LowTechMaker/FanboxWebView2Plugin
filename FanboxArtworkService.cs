@@ -5,10 +5,10 @@ namespace SceneGallery.Plugin.FanboxWebView2;
 
 internal sealed class FanboxArtworkService(
     FanboxMetadataCache cache,
-    Func<IFanboxMetadataClient?> getClient,
+    Func<CancellationToken, Task<IFanboxMetadataClient?>> getClient,
     FanboxCreatorCatalog catalog,
     FanboxCreatorResolution resolution,
-    FanboxPluginOperationDrain drain,
+    PluginOperationDrain drain,
     CancellationToken shutdownToken,
     Action<string> log)
 {
@@ -38,7 +38,8 @@ internal sealed class FanboxArtworkService(
             }
             if (cache.TryGetPost(id.Id, out var cached))
                 return FanboxArtworkMapper.ToArtworkInfo(id, cached, true);
-            var client = getClient();
+            // Shared producer: it must not depend on one caller's token, only on shutdown.
+            var client = await getClient(shutdownToken).ConfigureAwait(false);
             if (client is null) return null;
             var candidates = catalog.Load();
             if (key.CreatorId is null)
@@ -77,7 +78,7 @@ internal sealed class FanboxArtworkService(
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, shutdownToken);
             try
             {
-                var client = getClient();
+                var client = await getClient(linked.Token).ConfigureAwait(false);
                 if (client is null) return null;
                 var creator = await client.FetchCreatorAsync(key.Id, linked.Token).ConfigureAwait(false);
                 return creator is null ? null : new AuthorInfo(key, creator.Name, null,

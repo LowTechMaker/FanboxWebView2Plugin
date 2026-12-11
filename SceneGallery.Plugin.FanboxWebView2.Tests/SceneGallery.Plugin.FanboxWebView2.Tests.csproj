@@ -5,19 +5,27 @@
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <!-- The tests act as the host, so they compile against the same WebView2 projection the plugin uses;
+         without this the package's WPF copy conflicts with the WindowsBase reference assembly. -->
+    <WebView2EnableCsWinRTProjection>true</WebView2EnableCsWinRTProjection>
+    <WebView2EnableCsWinRTProjectionExcludeCoreRef>true</WebView2EnableCsWinRTProjectionExcludeCoreRef>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="coverlet.collector" Version="6.0.4" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
-    <PackageReference Include="NetArchTest.Rules" Version="1.3.2" />
-    <PackageReference Include="SceneGallery.PluginSdk" Version="1.3.0" PrivateAssets="all" />
+    <PackageReference Include="NetArchTest.Rules" Version="1.3.2" PrivateAssets="all" />
+    <PackageReference Include="SceneGallery.PluginSdk" Version="2.1.0" PrivateAssets="all" />
+    <PackageReference Include="SceneGallery.PluginCore" Version="1.0.0" PrivateAssets="all" />
+    <!-- Core leaves these to the host at run time; the tests are the host here. -->
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" PrivateAssets="all" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.9" />
     <PackageReference Include="xunit" Version="2.9.3" />
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
   </ItemGroup>
 
   <ItemGroup>
-    <Using Include="SceneGallery.PluginCommon" />
+    <Using Include="SceneGallery.PluginCore" />
     <Using Include="Xunit" />
   </ItemGroup>
 

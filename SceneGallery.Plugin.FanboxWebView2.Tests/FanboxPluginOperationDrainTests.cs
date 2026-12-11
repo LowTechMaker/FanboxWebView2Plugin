@@ -5,17 +5,6 @@ namespace SceneGallery.Plugin.FanboxWebView2.Tests;
 public sealed class FanboxPluginOperationDrainTests
 {
     [Fact]
-    public async Task PluginFetchArtworkInfo_AfterDispose_RejectsNewProducer()
-    {
-        using var plugin = new FanboxPlugin();
-        plugin.Dispose();
-
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => plugin.FetchArtworkInfoAsync(
-            new SceneGallery.PluginSdk.ArtworkId(plugin.ProviderId, "123"),
-            CancellationToken.None));
-    }
-
-    [Fact]
     public async Task Dispose_AfterProducerDrains_DisposesHostThenFlushesCache()
     {
         using var directory = new CacheTempDirectory();
@@ -32,7 +21,7 @@ public sealed class FanboxPluginOperationDrainTests
                 false,
                 [],
                 DateTimeOffset.UtcNow));
-        var drain = new FanboxPluginOperationDrain(
+        var drain = NewDrain(
             TimeSpan.FromSeconds(2),
             () => { },
             remaining =>
@@ -72,7 +61,7 @@ public sealed class FanboxPluginOperationDrainTests
     public async Task RunProducerAsync_AfterDispose_RejectsNewProducer()
     {
         var producerInvoked = false;
-        var drain = new FanboxPluginOperationDrain(
+        var drain = NewDrain(
             TimeSpan.FromSeconds(1),
             () => { },
             _ => { },
@@ -95,7 +84,7 @@ public sealed class FanboxPluginOperationDrainTests
         TimeSpan? hostRemaining = null;
         var cacheDisposeCount = 0;
         var timedOutProducerCount = 0;
-        var drain = new FanboxPluginOperationDrain(
+        var drain = NewDrain(
             TimeSpan.FromMilliseconds(50),
             () => { },
             remaining => hostRemaining = remaining,
@@ -126,7 +115,7 @@ public sealed class FanboxPluginOperationDrainTests
     {
         var order = new List<string>();
         var cacheDisposeCount = 0;
-        var drain = new FanboxPluginOperationDrain(
+        var drain = NewDrain(
             TimeSpan.FromMilliseconds(50),
             () => { },
             _ => order.Add("host"),
@@ -173,7 +162,7 @@ public sealed class FanboxPluginOperationDrainTests
     {
         using var shutdownCts = new CancellationTokenSource();
         var order = new List<string>();
-        var drain = new FanboxPluginOperationDrain(
+        var drain = NewDrain(
             TimeSpan.FromSeconds(2),
             () =>
             {
@@ -197,6 +186,12 @@ public sealed class FanboxPluginOperationDrainTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => producer);
         Assert.Equal(["cancel", "host", "cache"], order);
     }
+
+    /// <summary>The Fanbox ordering contract (cancel, host, cache) over the shared Core primitive, whose own rules are tested in the host repo.</summary>
+    private static PluginOperationDrain NewDrain(TimeSpan timeout, Action cancel, Action<TimeSpan> disposeHost,
+        Action disposeCache, Action<int> logTimeout)
+        => new(nameof(FanboxPlugin), timeout, cancel, deadline => { disposeHost(deadline.Remaining); return Task.CompletedTask; },
+            disposeCache, logTimeout);
 
     private static TaskCompletionSource NewSignal()
         => new(TaskCreationOptions.RunContinuationsAsynchronously);
