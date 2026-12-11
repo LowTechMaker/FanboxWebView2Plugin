@@ -9,6 +9,11 @@ on:
         description: "Release tag (e.g. v0.2.0)"
         required: true
         type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -16,7 +21,8 @@ permissions:
 
 jobs:
   release:
-    uses: LowTechMaker/KoikatsuSceneGallery/.github/workflows/plugin-release.yml@master
+    uses: LowTechMaker/KoikatsuSceneGallery/.github/workflows/plugin-release.yml@8db73c44e8a457c6b229b82d340120ee81ff3dc9 # Pack-Plugin.ps1
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
     secrets: inherit
